@@ -1,985 +1,417 @@
+"""Worker functions executed in the process pool (or sequentially for CUDA).
+
+Each worker receives a ``(row_id, job)`` tuple produced by ``DataFrame.iterrows()``
+where ``job`` describes one (channel, radius[, chunk/patch]) unit of work and
+the names of the shared memory segments holding the input image, the optional
+patch mask and the output feature array.
+
+Workers log and **re-raise** exceptions so that a failing job aborts the whole
+pipeline instead of silently leaving zeros in the output.
+"""
+
 import logging
-
-log = logging.getLogger("fastlbp")
-log.setLevel("DEBUG")
-
 import os
 import time
+from contextlib import ExitStack
 from multiprocessing import shared_memory
 
 import numpy as np
 
-# import lbp_cuda # import cuda worker from a separate package
-try:
-    from ._lbp_gpu import cuda_lbp  # noqa: F401
-
-    _HAS_CUDA_EXT = True
-except Exception:
-    _HAS_CUDA_EXT = False
-
 from .common import _features_dtype, _raw_features_dtype
 from .lbp import (
     uniform_lbp_uint8,
-    uniform_lbp_uint8_masked,
     uniform_lbp_uint8_padded_absolute,
-    uniform_lbp_uint8_padded_absolute_masked,
     uniform_lbp_uint8_padded_absolute_patch_masked,
     uniform_lbp_uint8_patch_masked,
 )
-from .utils import get_padded_region, get_patch
+from .utils import get_padded_region, patch_histograms
+
+try:
+    from ._lbp_gpu import cuda_lbp
+
+    _HAS_CUDA_EXT = True
+except ImportError:
+    cuda_lbp = None
+    _HAS_CUDA_EXT = False
+
+log = logging.getLogger("fastlbp")
+
+
+#####
+# helpers
+
+
+def _attach(stack: ExitStack, name: str) -> shared_memory.SharedMemory:
+    """Attach to an existing shared memory segment and close it when `stack` exits."""
+    shm = shared_memory.SharedMemory(name=name)
+    stack.callback(shm.close)
+    return shm
+
+
+def _shm_array(stack: ExitStack, name: str, shape, dtype) -> np.ndarray:
+    return np.ndarray(shape, dtype=dtype, buffer=_attach(stack, name).buf)
+
+
+def _patch_mask_name(job) -> str:
+    name = job.get("patch_mask_shm_name", "")
+    return name if isinstance(name, str) else ""
+
+
+def _try_load(path: str, caller: str, jobname: str, what: str):
+    if not path:
+        return None
+    try:
+        return np.load(path, mmap_mode="r")
+    except (OSError, ValueError):
+        log.debug(f"{caller}: worker {jobname}({os.getpid()}): no usable {what} cache at {path}")
+        return None
+
+
+def _try_save(path: str, arr: np.ndarray, caller: str, jobname: str, what: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        np.save(path, arr)
+    except OSError:
+        log.warning(f"{caller}: worker {jobname}({os.getpid()}): computation successful, but cannot save {what} cache")
+
+
+def _run_job_with_cache(job, caller: str, job_hist: np.ndarray, patchsize: int, patch_mask, compute_codes):
+    """
+    Shared caching logic of all pipelines.
+
+    - `job_hist` is the (nprows, npcols, P+2) output view for this job.
+    - `compute_codes()` returns the 2d array of LBP codes for the region covered by `job_hist`.
+    - `patch_mask` is the (nprows, npcols) patch mask of that region or None.
+
+    Returns the computed LBP codes or None if they were not computed (i.e. cache was used).
+    """
+    jobname = job["label"]
+    tmp_fpath = job["tmp_fpath"]
+    tmp_fpath_pixel = job["tmp_fpath_pixel"]
+    nbins = job_hist.shape[-1]
+
+    cached_hist = _try_load(tmp_fpath, caller, jobname, "histograms")
+    cached_codes = _try_load(tmp_fpath_pixel, caller, jobname, "lbp codes")
+
+    if cached_hist is not None:
+        log.info(f"{caller}: worker {jobname}({os.getpid()}): cache found! copying to output.")
+        np.copyto(job_hist, cached_hist)
+    elif cached_codes is not None:
+        log.info(f"{caller}: worker {jobname}({os.getpid()}): lbp codes cache found! Grouping into patches.")
+        patch_histograms(cached_codes, patchsize, nbins, patch_mask, out=job_hist)
+        if tmp_fpath:
+            _try_save(tmp_fpath, job_hist, caller, jobname, "histograms")
+
+    # Compute LBP codes if
+    # 1. nothing was cached, or
+    # 2. the lbp codes cache was requested but is missing (histograms cannot be "ungrouped").
+    if cached_codes is not None or (cached_hist is not None and not tmp_fpath_pixel):
+        return None
+
+    codes = compute_codes()
+
+    if cached_hist is None:
+        patch_histograms(codes, patchsize, nbins, patch_mask, out=job_hist)
+        if tmp_fpath:
+            _try_save(tmp_fpath, job_hist, caller, jobname, "histograms")
+
+    if tmp_fpath_pixel:
+        _try_save(tmp_fpath_pixel, codes, caller, jobname, "lbp codes")
+
+    return codes
+
+
+def _chunk_geometry(job, h: int, w: int):
+    """Pixel/patch coordinates and LBP paddings of a chunk job."""
+    patchsize = job["patchsize"]
+    chunksize = job["chunksize"]
+    padding_radius = int(np.ceil(job["radius"])) + 1
+
+    chunk_dim_0, chunk_dim_1 = int(job["chunk_dim_0"]), int(job["chunk_dim_1"])  # pixel-wise
+    row_px = int(job["chunk_origin_0"]) * chunksize * patchsize
+    col_px = int(job["chunk_origin_1"]) * chunksize * patchsize
+
+    return dict(
+        row_patches=row_px // patchsize,
+        col_patches=col_px // patchsize,
+        dim0_patches=chunk_dim_0 // patchsize,
+        dim1_patches=chunk_dim_1 // patchsize,
+        row_px=row_px,
+        col_px=col_px,
+        dim0=chunk_dim_0,
+        dim1=chunk_dim_1,
+        top=min(padding_radius, row_px),
+        bottom=min(padding_radius, h - (row_px + chunk_dim_0)),
+        left=min(padding_radius, col_px),
+        right=min(padding_radius, w - (col_px + chunk_dim_1)),
+    )
+
+
+#####
+# workers
 
 
 def __worker_fastlbp(args):
-    row_id, job = args
-    tmp_fpath = job["tmp_fpath"]
-    tmp_fpath_pixel = job["tmp_fpath_pixel"]
-
-    pid = os.getpid()
+    """Whole-image job: one (channel, radius) pair."""
+    _, job = args
+    caller = "run_fastlbp"
     jobname = job["label"]
-    log.info(f"run_fastlbp: worker {pid}: starting job {jobname}")
+    pid = os.getpid()
+    log.info(f"{caller}: worker {pid}: starting job {jobname}")
+    t0 = time.perf_counter()
 
     try:
-        t0 = time.perf_counter()
+        with ExitStack() as stack:
+            shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
+            nchannels, h, w = shape
+            patchsize = job["patchsize"]
+            nprows, npcols = h // patchsize, w // patchsize
+            offset, nbins = job["output_offset"], job["npoints"] + 2
 
-        shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
-        total_nfeatures = job["total_nfeatures"]
-        output_offset = job["output_offset"]
-
-        patchsize = job["patchsize"]
-        nchannels, h, w = shape
-        nprows, npcols = h // patchsize, w // patchsize
-
-        job_nfeatures = job["npoints"] + 2
-        job_patch_histograms_shape = (nprows, npcols, job_nfeatures)
-
-        # Obtain output memory
-        output_shm = shared_memory.SharedMemory(name=job["output_shm_name"])
-
-        all_patch_histograms = np.ndarray(
-            (nprows, npcols, total_nfeatures), dtype=_features_dtype, buffer=output_shm.buf
-        )
-        job_patch_histograms = all_patch_histograms[:, :, output_offset : (output_offset + job_nfeatures)]
-
-        # Try to use cached data
-        cached_result_mm = None
-        cached_result_mm_pixel = None
-
-        if not tmp_fpath:
-            log.debug(f"run_fastlbp: worker {jobname}({pid}): skipping cache")
-        else:
-            try:
-                cached_result_mm = np.load(tmp_fpath, mmap_mode="r")
-            except:
-                cached_result_mm = None
-                log.debug(f"run_fastlbp: worker {jobname}({pid}): no usable cache")
-
-        # read pixel level cache if available
-        if not tmp_fpath_pixel:
-            log.debug(f"run_fastlbp: worker {jobname}({pid}): skipping pixel cache")
-        else:
-            try:
-                cached_result_mm_pixel = np.load(tmp_fpath_pixel, mmap_mode="r")
-            except:
-                cached_result_mm_pixel = None
-                log.debug(f"run_fastlbp: worker {jobname}({pid}): no usable pixel cache")
-
-        # use cached results if found
-        if cached_result_mm is not None:
-            # Use cache and return
-
-            log.info(f"run_fastlbp: worker {jobname}({pid}): cache found! copying to output.")
-            np.copyto(job_patch_histograms, cached_result_mm)
-
-        # try to read pixel level cache
-        elif cached_result_mm_pixel is not None:
-            # use pixel level cache to group features into patches and return
-            log.info(
-                f"run_fastlbp: worker {jobname}({pid}): pixel cache found! Grouping into patches and copying to output."
+            all_hist = _shm_array(
+                stack, job["output_shm_name"], (nprows, npcols, job["total_nfeatures"]), _features_dtype
             )
-            using_patch_mask = "patch_mask_shm_name" in job and job["patch_mask_shm_name"]
+            job_hist = all_hist[:, :, offset : offset + nbins]
 
-            # TODO: DEBUG: test this
-            # add mask/no_mask in the cached result names to distinguish between
-            # different types of cache (masked vs not masked)
-            if using_patch_mask:
-                patch_mask_shm = shared_memory.SharedMemory(name=job["patch_mask_shm_name"])
-                patch_mask = np.ndarray((nprows, npcols), dtype=np.uint8, buffer=patch_mask_shm.buf)
+            patch_mask = None
+            if _patch_mask_name(job):
+                patch_mask = _shm_array(stack, _patch_mask_name(job), (nprows, npcols), np.uint8)
 
-            for pr in range(nprows):
-                for pc in range(npcols):
-                    if using_patch_mask and patch_mask[pr, pc] == 0:
-                        job_patch_histograms[pr, pc, :] = 0
-                    else:
-                        hist = np.bincount(
-                            get_patch(cached_result_mm_pixel, patchsize, pr, pc).flat, minlength=job_nfeatures
-                        )
-                        job_patch_histograms[pr, pc, :] = hist
-
-            # save grouped cache if it doesn't exists but was requested
-            if tmp_fpath:
-                log.debug(
-                    f"run_chunked_fastlbp: worker {jobname}({pid}): saving cached histograms from the pixel cache"
-                )
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath), exist_ok=True)
-                    np.save(tmp_fpath, job_patch_histograms)
-                except:
-                    log.warning(
-                        f"run_chunked_fastlbp: worker {jobname}({pid}): computation successful, but cannot save grouped tmp file from lbp codes"
+            def compute_codes():
+                img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
+                channel = img[job["channel"]]
+                if patch_mask is not None:
+                    log.debug(f"{caller}: worker {jobname}({pid}): using patch mask")
+                    return uniform_lbp_uint8_patch_masked(
+                        image=channel, patch_mask=patch_mask, patchsize=patchsize, P=job["npoints"], R=job["radius"]
                     )
+                return uniform_lbp_uint8(image=channel, P=job["npoints"], R=job["radius"])
 
-        # calculate LBP in two cases
-        # 1. No cached results were found
-        # 2. Pixel cache was requested but not found, which means it must be created from scratch.
-        # (As it is not possible to ungroup the patch cache even if it exists)
+            _run_job_with_cache(job, caller, job_hist, patchsize, patch_mask, compute_codes)
+    except Exception:
+        log.exception(f"{caller}: worker {jobname}({pid}): exception! Aborting execution.")
+        raise
 
-        if (cached_result_mm is None and cached_result_mm_pixel is None) or (
-            cached_result_mm_pixel is None and tmp_fpath_pixel
-        ):
-            # Compute full LBP and save different types of cache for now
-            # TODO: FIXME: use different flags to save different types of cache
-            # (patch level and/or pixel level)
-
-            img_data_shm = shared_memory.SharedMemory(name=job["img_shm_name"])
-            img_data = np.ndarray(shape, dtype=job["img_pixel_dtype"], buffer=img_data_shm.buf)
-
-            img_channel = img_data[job["channel"]]
-            assert img_channel.flags.c_contiguous
-            assert img_channel.dtype == np.uint8
-
-            using_image_mask = "img_mask_shm_name" in job and job["img_mask_shm_name"]
-            using_patch_mask = "patch_mask_shm_name" in job and job["patch_mask_shm_name"]
-
-            if using_image_mask:
-                log.debug(f"run_fastlbp: worker {jobname}({pid}): using image mask")
-                img_mask_shm = shared_memory.SharedMemory(name=job["img_mask_shm_name"])
-                img_mask = np.ndarray((h, w), dtype=np.uint8, buffer=img_mask_shm.buf)
-                lbp_results = uniform_lbp_uint8_masked(
-                    image=img_channel, mask=img_mask, P=job["npoints"], R=job["radius"]
-                )
-                img_mask_shm.close()
-            elif using_patch_mask:
-                log.debug(f"run_fastlbp: worker {jobname}({pid}): using patch mask")
-                patch_mask_shm = shared_memory.SharedMemory(name=job["patch_mask_shm_name"])
-                patch_mask = np.ndarray((nprows, npcols), dtype=np.uint8, buffer=patch_mask_shm.buf)
-                lbp_results = uniform_lbp_uint8_patch_masked(
-                    image=img_channel, patch_mask=patch_mask, patchsize=patchsize, P=job["npoints"], R=job["radius"]
-                )
-            else:
-                # if no mask is provided
-                log.debug(f"run_fastlbp: worker {jobname}({pid}): do not use mask")
-                lbp_results = uniform_lbp_uint8(image=img_channel, P=job["npoints"], R=job["radius"])
-
-            # assert lbp_results.dtype == _features_dtype
-
-            img_data_shm.close()
-
-            for pr in range(nprows):
-                for pc in range(npcols):
-                    if using_patch_mask and patch_mask[pr, pc] == 0:
-                        job_patch_histograms[pr, pc, :] = 0
-                    else:
-                        hist = np.bincount(get_patch(lbp_results, patchsize, pr, pc).flat, minlength=job_nfeatures)
-                        job_patch_histograms[pr, pc, :] = hist
-
-            if using_patch_mask:
-                patch_mask_shm.close()
-
-            # don't overwrite the grouped cache if it exists and
-            # we just recalculated LBP to save raw codes cache
-            if tmp_fpath and cached_result_mm is None:
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath), exist_ok=True)
-                    np.save(tmp_fpath, job_patch_histograms)
-                except:
-                    log.warning(
-                        f"run_fastlbp: worker {jobname}({pid}): computation successful, but cannot save tmp file"
-                    )
-
-            # save raw lbp features as reusable cache for subsequent runs
-            if tmp_fpath_pixel:
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath_pixel), exist_ok=True)
-                    np.save(tmp_fpath_pixel, lbp_results)
-                except:
-                    log.warning(
-                        f"run_fastlbp: worker {jobname}({pid}): computation successful, but cannot save pixel tmp file"
-                    )
-
-        output_shm.close()
-
-        log.info(f"run_fastlbp: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
-    except Exception as e:
-        log.error(f"run_fastlbp: worker {jobname}({pid}): exception! Aborting execution.")
-        log.error(e, exc_info=True)
-
+    log.info(f"{caller}: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
     return 0
 
 
-# prototyping
-# TODO: refactor and generalize
 def __chunked_worker_fastlbp(df_row_args):
-
-    row_id, job = df_row_args
-    tmp_fpath = job["tmp_fpath"]
-    tmp_fpath_pixel = job["tmp_fpath_pixel"]
-
-    pid = os.getpid()
+    """Chunked job: one (channel, radius, chunk) triple. The chunk is padded by radius+1 pixels."""
+    _, job = df_row_args
+    caller = "run_chunked_fastlbp"
     jobname = job["label"]
-    log.info(f"run_chunked_fastlbp: worker {pid}: starting job {jobname}")
+    pid = os.getpid()
+    log.info(f"{caller}: worker {pid}: starting job {jobname}")
+    t0 = time.perf_counter()
 
     try:
-        t0 = time.perf_counter()
+        with ExitStack() as stack:
+            shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
+            nchannels, h, w = shape
+            patchsize = job["patchsize"]
+            nprows, npcols = h // patchsize, w // patchsize
+            offset, nbins = job["output_offset"], job["npoints"] + 2
+            g = _chunk_geometry(job, h, w)
 
-        # TODO: add support for arbitrary number of axes
-        shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
-        total_nfeatures = job["total_nfeatures"]
-        output_offset = job["output_offset"]
-
-        patchsize = job["patchsize"]
-        chunksize = job["chunksize"]
-        padding_radius = job["radius"] + 1
-
-        # TODO: add support for arbitrary number of axes
-        chunk_row, chunk_col = job["chunk_origin_0"], job["chunk_origin_1"]  # chunk-wise
-        chunk_dim_0, chunk_dim_1 = job["chunk_dim_0"], job["chunk_dim_1"]  # pixel-wise
-
-        nchannels, h, w = shape
-        nprows, npcols = h // patchsize, w // patchsize
-
-        # determine the chunk padding in pixels
-        padding_top = chunk_row * chunksize * patchsize
-        padding_top = padding_radius if padding_radius < padding_top else padding_top
-
-        padding_bottom = h - (chunk_row * chunksize * patchsize + chunk_dim_0)
-        padding_bottom = padding_radius if padding_radius < padding_bottom else padding_bottom
-
-        padding_left = chunk_col * chunksize * patchsize
-        padding_left = padding_radius if padding_radius < padding_left else padding_left
-
-        padding_right = w - (chunk_col * chunksize * patchsize + chunk_dim_1)
-        padding_right = padding_radius if padding_radius < padding_right else padding_right
-
-        # get coordinates and dimensions of the current chunk in patches
-        assert chunk_dim_0 % patchsize == 0
-        assert chunk_dim_1 % patchsize == 0
-
-        chunk_dim_0_patches = chunk_dim_0 // patchsize
-        chunk_dim_1_patches = chunk_dim_1 // patchsize
-
-        chunk_row_in_patches = chunk_row * chunksize
-        chunk_col_in_patches = chunk_col * chunksize
-
-        chunk_row_in_pixels = chunk_row_in_patches * patchsize
-        chunk_col_in_pixels = chunk_col_in_patches * patchsize
-
-        job_nfeatures = job["npoints"] + 2
-        job_patch_histograms_shape = (nprows, npcols, job_nfeatures)
-
-        # Obtain output memory
-        output_shm = shared_memory.SharedMemory(name=job["output_shm_name"])
-
-        all_histograms = np.ndarray((nprows, npcols, total_nfeatures), dtype=_features_dtype, buffer=output_shm.buf)
-
-        # each job processes only one chunk
-
-        # get current chunk patches
-        chunk_histograms = all_histograms[
-            chunk_row_in_patches : (chunk_row_in_patches + chunk_dim_0_patches),
-            chunk_col_in_patches : (chunk_col_in_patches + chunk_dim_1_patches),
-            :,
-        ]
-
-        # get features for the current chunk
-        job_chunk_histogram = chunk_histograms[..., output_offset : (output_offset + job_nfeatures)]
-
-        # Try to use cached data
-        cached_result_mm = None
-        cached_result_mm_pixel = None
-
-        if not tmp_fpath:
-            # don't use cache at all
-            log.debug(f"run_chunked_fastlbp: worker {jobname}({pid}): skipping cache")
-        else:
-            # try to find existing cached result for the current job
-            try:
-                cached_result_mm = np.load(tmp_fpath, mmap_mode="r")
-            except:
-                cached_result_mm = None
-                log.debug(f"run_chunked_fastlbp: worker {jobname}({pid}): no usable cache")
-
-        # read pixel level cache if available
-        if not tmp_fpath_pixel:
-            log.debug(f"run_chunked_fastlbp: worker {jobname}({pid}): skipping pixel cache")
-        else:
-            try:
-                cached_result_mm_pixel = np.load(tmp_fpath_pixel, mmap_mode="r")
-            except:
-                cached_result_mm_pixel = None
-                log.debug(f"run_chunked_fastlbp: worker {jobname}({pid}): no usable pixel cache")
-
-        # use cached results if found
-        if cached_result_mm is not None:
-            # Use cache and return
-
-            log.info(f"run_chunked_fastlbp: worker {jobname}({pid}): cache found! copying to output.")
-            np.copyto(job_chunk_histogram, cached_result_mm)
-
-        # else try to read pixel level cache
-        elif cached_result_mm_pixel is not None:
-            # use pixel level cache to group features into patches and return
-            log.info(
-                f"run_chunked_fastlbp: worker {jobname}({pid}): pixel cache found! Grouping into patches and copying to output."
+            all_hist = _shm_array(
+                stack, job["output_shm_name"], (nprows, npcols, job["total_nfeatures"]), _features_dtype
             )
+            rows = slice(g["row_patches"], g["row_patches"] + g["dim0_patches"])
+            cols = slice(g["col_patches"], g["col_patches"] + g["dim1_patches"])
+            job_hist = all_hist[rows, cols, offset : offset + nbins]
 
-            using_patch_mask = "patch_mask_shm_name" in job and job["patch_mask_shm_name"]
+            patch_mask_chunk = None
+            if _patch_mask_name(job):
+                patch_mask = _shm_array(stack, _patch_mask_name(job), (nprows, npcols), np.uint8)
+                patch_mask_chunk = np.ascontiguousarray(patch_mask[rows, cols])
 
-            if using_patch_mask:
-                patch_mask_shm = shared_memory.SharedMemory(name=job["patch_mask_shm_name"])
-                patch_mask = np.ndarray((nprows, npcols), dtype=np.uint8, buffer=patch_mask_shm.buf)
-                patch_mask_chunk = get_padded_region(
-                    patch_mask,
-                    chunk_row_in_patches,
-                    chunk_col_in_patches,
-                    chunk_dim_0_patches,
-                    chunk_dim_1_patches,
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-
-            # compute histograms for patches inside the current chunk
-            for patch_i in range(chunk_dim_0_patches):
-                for patch_j in range(chunk_dim_1_patches):
-                    if using_patch_mask and patch_mask_chunk[patch_i, patch_j] == 0:
-                        job_chunk_histogram[patch_i, patch_j, :] = 0
-                        continue
-
-                    chunk_patch_hist = get_patch(cached_result_mm_pixel, patchsize, patch_i, patch_j)
-                    hist = np.bincount(chunk_patch_hist.flat, minlength=job_nfeatures)
-
-                    job_chunk_histogram[patch_i, patch_j, :] = hist
-
-            # save grouped cache if it doesn't exists but was requested
-            if tmp_fpath:
-                log.debug(
-                    f"run_chunked_fastlbp: worker {jobname}({pid}): saving cached histograms from the pixel cache"
-                )
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath), exist_ok=True)
-                    np.save(tmp_fpath, job_chunk_histogram)
-                except:
-                    log.warning(
-                        f"run_chunked_fastlbp: worker {jobname}({pid}): computation successful, but cannot save grouped tmp file from lbp codes"
+            def compute_codes():
+                img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
+                chunk = np.ascontiguousarray(
+                    get_padded_region(
+                        img[job["channel"]],
+                        g["row_px"],
+                        g["col_px"],
+                        g["dim0"],
+                        g["dim1"],
+                        g["top"],
+                        g["bottom"],
+                        g["left"],
+                        g["right"],
                     )
-
-        # calculate LBP in two cases
-        # 1. No cached results were found
-        # 2. Pixel cache was requested but not found, which means it must be created from scratch.
-        # (As it is not possible to ungroup the patch cache even if it exists)
-
-        if (cached_result_mm is None and cached_result_mm_pixel is None) or (
-            cached_result_mm_pixel is None and tmp_fpath_pixel
-        ):
-            # Compute full LBP **for the current chunk** and save both types of cache
-
-            # TODO: FIXME: use different flags to save different types of cache
-            # (patch level and/or pixel level)
-
-            img_data_shm = shared_memory.SharedMemory(name=job["img_shm_name"])
-            img_data = np.ndarray(shape, dtype=job["img_pixel_dtype"], buffer=img_data_shm.buf)
-
-            img_channel_full = img_data[job["channel"]]
-            assert img_channel_full.flags.c_contiguous
-            assert img_channel_full.dtype == np.uint8
-
-            # extract padded chunk from the image to process by the worker
-            img_channel_chunk_not_contiguous = get_padded_region(
-                img_channel_full,
-                chunk_row_in_pixels,
-                chunk_col_in_pixels,
-                chunk_dim_0,
-                chunk_dim_1,
-                padding_top,
-                padding_bottom,
-                padding_left,
-                padding_right,
-            )
-
-            # TODO: DEBUG:
-            # not sure if this is true for the chunk only
-
-            img_channel_chunk = np.ascontiguousarray(img_channel_chunk_not_contiguous)
-
-            assert img_channel_chunk.flags.c_contiguous
-            assert img_channel_chunk.dtype == np.uint8
-
-            using_image_mask = "img_mask_shm_name" in job and job["img_mask_shm_name"]
-            using_patch_mask = "patch_mask_shm_name" in job and job["patch_mask_shm_name"]
-
-            if using_image_mask:
-                log.debug(f"run_chunked_fastlbp: worker {jobname}({pid}): using image mask")
-                img_mask_shm = shared_memory.SharedMemory(name=job["img_mask_shm_name"])
-                img_mask = np.ndarray((h, w), dtype=np.uint8, buffer=img_mask_shm.buf)
-
-                # we don't need to use padding for chunk mask as
-                # the LBP codes are not computed for the padding region anyway
-
-                # FIXME: reduce mask usage overhead in chunked version
-                img_mask_chunk = get_padded_region(
-                    img_mask, chunk_row_in_pixels, chunk_col_in_pixels, chunk_dim_0, chunk_dim_1, 0, 0, 0, 0
                 )
-
-                img_mask_chunk = np.ascontiguousarray(img_mask_chunk)
-
-                lbp_results = uniform_lbp_uint8_padded_absolute_masked(
-                    image=img_channel_chunk,
-                    mask=img_mask_chunk,
+                common = dict(
+                    image=chunk,
                     P=job["npoints"],
                     R=job["radius"],
-                    abs_r=chunk_row_in_pixels,
-                    abs_c=chunk_col_in_pixels,
-                    paddings_top_bottom_left_right=[padding_top, padding_bottom, padding_left, padding_right],
+                    abs_r=g["row_px"],
+                    abs_c=g["col_px"],
+                    paddings_top_bottom_left_right=[g["top"], g["bottom"], g["left"], g["right"]],
                 )
-
-                img_mask_shm.close()
-
-            elif using_patch_mask:
-                log.debug(f"run_chunked_fastlbp: worker {jobname}({pid}): using patch mask")
-
-                patch_mask_shm = shared_memory.SharedMemory(name=job["patch_mask_shm_name"])
-                patch_mask = np.ndarray((nprows, npcols), dtype=np.uint8, buffer=patch_mask_shm.buf)
-
-                # get region from the patch mask corresponding to the current chunk
-                # no padding is needed for that, I just use this func instead of explicit slices
-                # TODO: add get_region() function to utils
-                patch_mask_chunk = get_padded_region(
-                    patch_mask,
-                    chunk_row_in_patches,
-                    chunk_col_in_patches,
-                    chunk_dim_0_patches,
-                    chunk_dim_1_patches,
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-
-                patch_mask_chunk = np.ascontiguousarray(patch_mask_chunk)
-
-                lbp_results = uniform_lbp_uint8_padded_absolute_patch_masked(
-                    image=img_channel_chunk,
-                    patch_mask=patch_mask_chunk,
-                    patchsize=patchsize,
-                    P=job["npoints"],
-                    R=job["radius"],
-                    abs_r=chunk_row_in_pixels,
-                    abs_c=chunk_col_in_pixels,
-                    paddings_top_bottom_left_right=[padding_top, padding_bottom, padding_left, padding_right],
-                )
-
-            else:
-                # if no mask is provided
-                log.debug(
-                    f"run_chunked_fastlbp: worker {jobname}({pid}) absolute coordinates {chunk_row_in_pixels} {chunk_col_in_pixels}: do not use mask"
-                )
-
-                lbp_results = uniform_lbp_uint8_padded_absolute(
-                    image=img_channel_chunk,
-                    P=job["npoints"],
-                    R=job["radius"],
-                    abs_r=chunk_row_in_pixels,
-                    abs_c=chunk_col_in_pixels,
-                    paddings_top_bottom_left_right=[padding_top, padding_bottom, padding_left, padding_right],
-                )
-
-            # assert lbp_results.dtype == _features_dtype
-
-            img_data_shm.close()
-
-            # group lbp results in the chunk patch-wise
-
-            # compute histograms for patches inside the current chunk
-            for patch_i in range(chunk_dim_0_patches):
-                for patch_j in range(chunk_dim_1_patches):
-
-                    if using_patch_mask and patch_mask_chunk[patch_i, patch_j] == 0:
-                        job_chunk_histogram[patch_i, patch_j, :] = 0
-                        continue
-
-                    curr_patch_lbp_results = get_patch(lbp_results, patchsize, patch_i, patch_j)
-
-                    curr_patch_hist = np.bincount(curr_patch_lbp_results.flat, minlength=job_nfeatures)
-
-                    job_chunk_histogram[patch_i, patch_j, :] = curr_patch_hist
-
-            if using_patch_mask:
-                patch_mask_shm.close()
-
-            # don't overwrite the grouped cache if it exists and
-            # we just recalculated LBP to save raw codes cache
-            if tmp_fpath and cached_result_mm is None:
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath), exist_ok=True)
-                    np.save(tmp_fpath, job_chunk_histogram)
-                except:
-                    log.warning(
-                        f"run_chunked_fastlbp: worker {jobname}({pid}): computation successful, but cannot save tmp file"
+                if patch_mask_chunk is not None:
+                    log.debug(f"{caller}: worker {jobname}({pid}): using patch mask")
+                    return uniform_lbp_uint8_padded_absolute_patch_masked(
+                        patch_mask=patch_mask_chunk, patchsize=patchsize, **common
                     )
+                return uniform_lbp_uint8_padded_absolute(**common)
 
-            # save raw lbp features as reusable cache for subsequent runs
-            if tmp_fpath_pixel:
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath_pixel), exist_ok=True)
-                    np.save(tmp_fpath_pixel, lbp_results)
-                except:
-                    log.warning(
-                        f"run_chunked_fastlbp: worker {jobname}({pid}): computation successful, but cannot save pixel tmp file"
-                    )
+            _run_job_with_cache(job, caller, job_hist, patchsize, patch_mask_chunk, compute_codes)
+    except Exception:
+        log.exception(f"{caller}: worker {jobname}({pid}): exception! Aborting execution.")
+        raise
 
-        output_shm.close()
-
-        log.info(f"run_chunked_fastlbp: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
-    except Exception as e:
-        log.error(f"run_chunked_fastlbp: worker {jobname}({pid}): exception! Aborting execution.")
-        log.error(e, exc_info=True)
-
+    log.info(f"{caller}: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
     return 0
 
 
 def __single_patch_fastlbp_worker(df_row_args):
-
-    row_id, job = df_row_args
-
-    pid = os.getpid()
+    """Single patch job: one (channel, radius, patch center) triple."""
+    _, job = df_row_args
+    caller = "run_patch_fastlbp"
     jobname = job["label"]
+    pid = os.getpid()
+    log.info(f"{caller}: worker {pid}: starting job {jobname}")
+    t0 = time.perf_counter()
 
-    return_raw_features = job["return_raw_features"]
-
-    log.info(f"run_patched_fastlbp: worker {pid}: starting job {jobname}")
     try:
-        t0 = time.perf_counter()
+        with ExitStack() as stack:
+            shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
+            nchannels, h, w = shape
+            patchsize = job["patchsize"]
+            offset, nbins = job["output_offset"], job["npoints"] + 2
 
-        # TODO: add support for arbitrary number of axes
-        shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
-        total_nfeatures = job["total_nfeatures"]
-        output_offset = job["output_offset"]
+            # patch extent around its center
+            before = (patchsize - 1) // 2
+            after = patchsize - 1 - before
+            padding_radius = int(np.ceil(job["radius"])) + 1
+            center_0, center_1 = job["patch_center_coords"]
 
-        patchsize = job["patchsize"]
+            # absolute coordinates of the patch itself (without the LBP padding)
+            top_0, left_0 = center_0 - before, center_1 - before
+            bottom_0, right_0 = center_0 + after + 1, center_1 + after + 1
+            if top_0 < 0 or left_0 < 0 or bottom_0 > h or right_0 > w:
+                raise ValueError(f"patch centered at {(center_0, center_1)} does not fit into the image {(h, w)}")
 
-        left_dist = (patchsize - 1) // 2
-        if patchsize % 2 == 0:
-            right_dist = patchsize // 2
-        else:
-            right_dist = left_dist
+            pad_top = min(padding_radius, top_0)
+            pad_left = min(padding_radius, left_0)
+            pad_bottom = min(padding_radius, h - bottom_0)
+            pad_right = min(padding_radius, w - right_0)
 
-        top_dist = left_dist
-        bottom_dist = right_dist
+            img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
+            padded_patch = np.ascontiguousarray(
+                img[job["channel"]][top_0 - pad_top : bottom_0 + pad_bottom, left_0 - pad_left : right_0 + pad_right]
+            )
 
-        padding_radius = job["radius"] + 1
+            lbp_results = uniform_lbp_uint8_padded_absolute(
+                image=padded_patch,
+                P=job["npoints"],
+                R=job["radius"],
+                abs_r=top_0,
+                abs_c=left_0,
+                paddings_top_bottom_left_right=[pad_top, pad_bottom, pad_left, pad_right],
+            )
+            assert lbp_results.shape == (patchsize, patchsize)
 
-        padding_left = left_dist + padding_radius
-        padding_right = right_dist + padding_radius
-        padding_top = top_dist + padding_radius
-        padding_bottom = bottom_dist + padding_radius
+            all_hist = _shm_array(stack, job["output_shm_name"], (job["total_nfeatures"],), _features_dtype)
+            all_hist[offset : offset + nbins] = np.bincount(lbp_results.ravel(), minlength=nbins)
+    except Exception:
+        log.exception(f"{caller}: worker {jobname}({pid}): exception! Aborting execution.")
+        raise
 
-        center_coord_0, center_coord_1 = job["patch_center_coords"]
-
-        nchannels, h, w = shape
-
-        job_nfeatures = job["npoints"] + 2
-
-        # Obtain output memory
-        output_shm = shared_memory.SharedMemory(name=job["output_shm_name"])
-
-        all_histograms = np.ndarray(total_nfeatures, dtype=_features_dtype, buffer=output_shm.buf)
-
-        # get features for the job
-        job_histogram = all_histograms[output_offset : (output_offset + job_nfeatures)]
-
-        img_data_shm = shared_memory.SharedMemory(name=job["img_shm_name"])
-        img_data = np.ndarray(shape, dtype=job["img_pixel_dtype"], buffer=img_data_shm.buf)
-
-        img_channel_full = img_data[job["channel"]]
-
-        assert img_channel_full.flags.c_contiguous
-        assert img_channel_full.dtype == np.uint8
-
-        # extract padded patch from the image to process by the worker
-        padded_bbox_left, padded_bbox_right = center_coord_1 - padding_left, center_coord_1 + padding_right + 1
-        padded_bbox_top, padded_bbox_bottom = center_coord_0 - padding_top, center_coord_0 + padding_bottom + 1
-
-        padded_bbox_left, delta_padding_left = max(padded_bbox_left, 0), (
-            0 if padded_bbox_left >= 0 else abs(padded_bbox_left)
-        )
-        padded_bbox_right, delta_padding_right = min(padded_bbox_right, w), (
-            0 if w - padded_bbox_right >= 0 else abs(w - padded_bbox_right)
-        )
-
-        padded_bbox_top, delta_padding_top = max(padded_bbox_top, 0), (
-            0 if padded_bbox_top >= 0 else abs(padded_bbox_top)
-        )
-        padded_bbox_bottom, delta_padding_bottom = min(padded_bbox_bottom, h), (
-            0 if h - padded_bbox_bottom >= 0 else abs(h - padded_bbox_bottom)
-        )
-
-        img_padded_patch = img_channel_full[padded_bbox_top:padded_bbox_bottom, padded_bbox_left:padded_bbox_right]
-
-        img_padded_patch_contiguous = np.ascontiguousarray(img_padded_patch)
-
-        assert img_padded_patch_contiguous.flags.c_contiguous
-        assert img_padded_patch_contiguous.dtype == np.uint8
-
-        # if no mask is provided
-        log.debug(f"run_patched_fastlbp: worker {jobname}({pid}) patch coordinates {center_coord_0} {center_coord_1}")
-
-        lbp_results = uniform_lbp_uint8_padded_absolute(
-            image=img_padded_patch_contiguous,
-            P=job["npoints"],
-            R=job["radius"],
-            abs_r=max(center_coord_1 - padding_top, 0),
-            abs_c=max(center_coord_0 - padding_left, 0),
-            paddings_top_bottom_left_right=[
-                padding_radius - delta_padding_top,
-                padding_radius - delta_padding_bottom,
-                padding_radius - delta_padding_left,
-                padding_radius - delta_padding_right,
-            ],
-        )
-
-        assert lbp_results.shape == (patchsize, patchsize)
-
-        img_padded_patch_to_return = img_padded_patch.copy()
-
-        img_data_shm.close()
-
-        job_histogram[:] = np.bincount(lbp_results.flat, minlength=job_nfeatures)
-
-        output_shm.close()
-
-        log.info(f"run_patched_fastlbp: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
-
-    except Exception as e:
-        log.error(f"run_patched_fastlbp: worker {jobname}({pid}): exception! Aborting execution.")
-        log.error(e, exc_info=True)
-
-    if return_raw_features:
-        return lbp_results
-    else:
-        return 0
+    log.info(f"{caller}: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
+    return lbp_results if job["return_raw_features"] else 0
 
 
 def __cuda_worker_fastlbp(df_row_args):
+    """CUDA job: one (channel, radius, chunk) triple, executed in the main process."""
     if not _HAS_CUDA_EXT:
-        raise ImportError("fastlbp GPU extension not available. Install with CUDA and the [gpu] extra.")
+        raise ImportError(
+            "fastlbp was built without CUDA support. Reinstall with a CUDA toolkit available, e.g. "
+            "`FASTLBP_CUDA=1 CUDA_HOME=/usr/local/cuda pip install --no-binary fastlbp fastlbp`."
+        )
 
-    row_id, job = df_row_args
-    tmp_fpath = job["tmp_fpath"]
-    tmp_fpath_pixel = job["tmp_fpath_pixel"]
-
-    pid = os.getpid()
+    _, job = df_row_args
+    caller = "run_cuda_fastlbp"
     jobname = job["label"]
-    log.info(f"run_cuda_fastlbp: worker {pid}: starting job {jobname}")
+    pid = os.getpid()
+    log.info(f"{caller}: starting job {jobname}")
+    t0 = time.perf_counter()
 
     try:
-        t0 = time.perf_counter()
+        with ExitStack() as stack:
+            shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
+            nchannels, h, w = shape
+            patchsize = job["patchsize"]
+            nprows, npcols = h // patchsize, w // patchsize
+            offset, nbins = job["output_offset"], job["npoints"] + 2
+            g = _chunk_geometry(job, h, w)
 
-        # TODO: add support for arbitrary number of axes
-        shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
-        total_nfeatures = job["total_nfeatures"]
-        total_raw_nfeatures = job["total_raw_nfeatures"]
-        output_offset = job["output_offset"]
-        raw_output_dimension = job["raw_output_dimension"]
-
-        patchsize = job["patchsize"]
-        chunksize = job["chunksize"]
-        padding_radius = job["radius"] + 1
-
-        # TODO: add support for arbitrary number of axes
-        chunk_row, chunk_col = job["chunk_origin_0"], job["chunk_origin_1"]  # chunk-wise
-        chunk_dim_0, chunk_dim_1 = job["chunk_dim_0"], job["chunk_dim_1"]  # pixel-wise
-
-        nchannels, h, w = shape
-        nprows, npcols = h // patchsize, w // patchsize
-
-        # determine the chunk padding in pixels
-        padding_top = chunk_row * chunksize * patchsize
-        padding_top = padding_radius if padding_radius < padding_top else padding_top
-
-        padding_bottom = h - (chunk_row * chunksize * patchsize + chunk_dim_0)
-        padding_bottom = padding_radius if padding_radius < padding_bottom else padding_bottom
-
-        padding_left = chunk_col * chunksize * patchsize
-        padding_left = padding_radius if padding_radius < padding_left else padding_left
-
-        padding_right = w - (chunk_col * chunksize * patchsize + chunk_dim_1)
-        padding_right = padding_radius if padding_radius < padding_right else padding_right
-
-        # get coordinates and dimensions of the current chunk in patches
-        # print(f'{chunk_dim_0 = } DEBUG')
-
-        # assert chunk_dim_0 % patchsize == 0
-        # assert chunk_dim_1 % patchsize == 0
-
-        chunk_dim_0_patches = chunk_dim_0 // patchsize
-        chunk_dim_1_patches = chunk_dim_1 // patchsize
-
-        chunk_row_in_patches = chunk_row * chunksize
-        chunk_col_in_patches = chunk_col * chunksize
-
-        chunk_row_in_pixels = chunk_row_in_patches * patchsize
-        chunk_col_in_pixels = chunk_col_in_patches * patchsize
-
-        job_nfeatures = job["npoints"] + 2
-        job_patch_histograms_shape = (nprows, npcols, job_nfeatures)
-
-        # Obtain output memory
-        output_shm = shared_memory.SharedMemory(name=job["output_shm_name"])
-
-        raw_output_shm = None
-        if job["raw_output_shm_name"] is not None:
-            raw_output_shm = shared_memory.SharedMemory(name=job["raw_output_shm_name"])
-
-        all_histograms = np.ndarray((nprows, npcols, total_nfeatures), dtype=_features_dtype, buffer=output_shm.buf)
-
-        if raw_output_shm is not None:
-            all_raw_features = np.ndarray(
-                (h, w, total_raw_nfeatures), dtype=_raw_features_dtype, buffer=raw_output_shm.buf
+            all_hist = _shm_array(
+                stack, job["output_shm_name"], (nprows, npcols, job["total_nfeatures"]), _features_dtype
             )
-        else:
-            all_raw_features = None
+            rows = slice(g["row_patches"], g["row_patches"] + g["dim0_patches"])
+            cols = slice(g["col_patches"], g["col_patches"] + g["dim1_patches"])
+            job_hist = all_hist[rows, cols, offset : offset + nbins]
 
-        # each job processes only one chunk
+            patch_mask_chunk = None
+            if _patch_mask_name(job):
+                patch_mask = _shm_array(stack, _patch_mask_name(job), (nprows, npcols), np.uint8)
+                patch_mask_chunk = np.ascontiguousarray(patch_mask[rows, cols])
 
-        # get current chunk patches
-        # print(f'{chunk_row_in_patches = } {chunk_dim_0_patches = } worker debug')
-        chunk_histograms = all_histograms[
-            chunk_row_in_patches : (chunk_row_in_patches + chunk_dim_0_patches),
-            chunk_col_in_patches : (chunk_col_in_patches + chunk_dim_1_patches),
-            :,
-        ]
-
-        chunk_raw_features = (
-            all_raw_features[
-                (chunk_row_in_pixels - padding_top) : (chunk_row_in_pixels + chunk_dim_0 + padding_bottom),
-                (chunk_col_in_pixels - padding_left) : (chunk_col_in_pixels + chunk_dim_1 + padding_right),
-                :,
-            ]
-            if all_raw_features is not None
-            else None
-        )
-
-        # print(f'{all_raw_features.shape = } {chunk_raw_features.shape = }') DEBUG
-
-        # get features for the current chunk
-        job_chunk_histogram = chunk_histograms[..., output_offset : (output_offset + job_nfeatures)]
-        job_chunk_raw_features = (
-            chunk_raw_features[..., raw_output_dimension] if chunk_raw_features is not None else None
-        )
-
-        # Try to use cached data
-        cached_result_mm = None
-        cached_result_mm_pixel = None
-
-        if not tmp_fpath:
-            # don't use cache at all
-            log.debug(f"run_cuda_fastlbp: worker {jobname}({pid}): skipping cache")
-        else:
-            # try to find existing cached result for the current job
-            try:
-                cached_result_mm = np.load(tmp_fpath, mmap_mode="r")
-            except:
-                cached_result_mm = None
-                log.debug(f"run_cuda_fastlbp: worker {jobname}({pid}): no usable cache")
-
-        # read pixel level cache if available
-        if not tmp_fpath_pixel:
-            log.debug(f"run_cuda_fastlbp: worker {jobname}({pid}): skipping pixel cache")
-        else:
-            try:
-                cached_result_mm_pixel = np.load(tmp_fpath_pixel, mmap_mode="r")
-            except:
-                cached_result_mm_pixel = None
-                log.debug(f"run_cuda_fastlbp: worker {jobname}({pid}): no usable pixel cache")
-
-        # use cached results if found
-        if cached_result_mm is not None:
-            # Use cache and return
-
-            log.info(f"run_cuda_fastlbp: worker {jobname}({pid}): cache found! copying to output.")
-            np.copyto(job_chunk_histogram, cached_result_mm)
-
-        # else try to read pixel level cache
-        elif cached_result_mm_pixel is not None:
-            # use pixel level cache to group features into patches and return
-            log.info(
-                f"run_cuda_fastlbp: worker {jobname}({pid}): pixel cache found! Grouping into patches and copying to output."
-            )
-
-            using_patch_mask = "patch_mask_shm_name" in job and job["patch_mask_shm_name"]
-
-            if using_patch_mask:
-                patch_mask_shm = shared_memory.SharedMemory(name=job["patch_mask_shm_name"])
-                patch_mask = np.ndarray((nprows, npcols), dtype=np.uint8, buffer=patch_mask_shm.buf)
-                patch_mask_chunk = get_padded_region(
-                    patch_mask,
-                    chunk_row_in_patches,
-                    chunk_col_in_patches,
-                    chunk_dim_0_patches,
-                    chunk_dim_1_patches,
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-
-            # compute histograms for patches inside the current chunk
-            for patch_i in range(chunk_dim_0_patches):
-                for patch_j in range(chunk_dim_1_patches):
-                    if using_patch_mask and patch_mask_chunk[patch_i, patch_j] == 0:
-                        job_chunk_histogram[patch_i, patch_j, :] = 0
-                        continue
-
-                    chunk_patch_hist = get_patch(cached_result_mm_pixel, patchsize, patch_i, patch_j)
-                    hist = np.bincount(chunk_patch_hist.flat, minlength=job_nfeatures)
-
-                    job_chunk_histogram[patch_i, patch_j, :] = hist
-
-            # save grouped cache if it doesn't exists but was requested
-            if tmp_fpath:
-                log.debug(f"run_cuda_fastlbp: worker {jobname}({pid}): saving cached histograms from the pixel cache")
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath), exist_ok=True)
-                    np.save(tmp_fpath, job_chunk_histogram)
-                except:
-                    log.warning(
-                        f"run_cuda_fastlbp: worker {jobname}({pid}): computation successful, but cannot save grouped tmp file from lbp codes"
+            def compute_codes():
+                img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
+                chunk = np.ascontiguousarray(
+                    get_padded_region(
+                        img[job["channel"]],
+                        g["row_px"],
+                        g["col_px"],
+                        g["dim0"],
+                        g["dim1"],
+                        g["top"],
+                        g["bottom"],
+                        g["left"],
+                        g["right"],
                     )
-
-        # calculate LBP in two cases
-        # 1. No cached results were found
-        # 2. Pixel cache was requested but not found, which means it must be created from scratch.
-        # (As it is not possible to ungroup the patch cache even if it exists)
-
-        if (cached_result_mm is None and cached_result_mm_pixel is None) or (
-            cached_result_mm_pixel is None and tmp_fpath_pixel
-        ):
-            # Compute full LBP **for the current chunk** and save both types of cache
-
-            # TODO: FIXME: use different flags to save different types of cache
-            # (patch level and/or pixel level)
-
-            img_data_shm = shared_memory.SharedMemory(name=job["img_shm_name"])
-            img_data = np.ndarray(shape, dtype=job["img_pixel_dtype"], buffer=img_data_shm.buf)
-
-            img_channel_full = img_data[job["channel"]]
-            assert img_channel_full.flags.c_contiguous
-            assert img_channel_full.dtype == np.uint8
-
-            # extract padded chunk from the image to process by the worker
-            img_channel_chunk_not_contiguous = get_padded_region(
-                img_channel_full,
-                chunk_row_in_pixels,
-                chunk_col_in_pixels,
-                chunk_dim_0,
-                chunk_dim_1,
-                padding_top,
-                padding_bottom,
-                padding_left,
-                padding_right,
-            )
-
-            # print(f'{img_channel_chunk_not_contiguous.shape = } {(chunk_dim_0, chunk_dim_1) = }') DEBUG
-
-            # TODO: DEBUG:
-            # not sure if this is true for the chunk only
-
-            img_channel_chunk = np.ascontiguousarray(img_channel_chunk_not_contiguous)
-
-            # print(f'{chunk_row_in_pixels = } {chunk_col_in_pixels} {chunk_dim_0} {chunk_dim_1}')
-            # print(f'{padding_top = } {padding_bottom = } {padding_left = } {padding_right = }')
-            # print(f'{img_channel_chunk_not_contiguous.shape = } {img_channel_chunk.shape = }')
-
-            assert img_channel_chunk.flags.c_contiguous
-            assert img_channel_chunk.dtype == np.uint8
-
-            using_image_mask = "img_mask_shm_name" in job and job["img_mask_shm_name"]
-            using_patch_mask = "patch_mask_shm_name" in job and job["patch_mask_shm_name"]
-
-            if using_image_mask:
-                # TODO:
-                return
-
-            elif using_patch_mask:
-                # TODO:
-                return
-
-            else:
-                # if no mask is provided
-                log.debug(
-                    f"run_cuda_fastlbp: worker {jobname}({pid}) absolute coordinates {chunk_row_in_pixels} {chunk_col_in_pixels}: do not use mask"
                 )
-
-                lbp_results = np.zeros(shape=img_channel_chunk.shape, dtype=np.uint32)
-
+                padded_codes = np.zeros(chunk.shape, dtype=np.uint16)
                 cuda_lbp(
-                    img_channel_chunk, lbp_results, P=job["npoints"], R=job["radius"]
-                )  # FIXME TODO: use absolute coordinates as in the CPU chunked version!!
-                lbp_results = lbp_results.astype(np.uint16)  # DEBUG TODO: remove this
+                    chunk,
+                    padded_codes,
+                    job["npoints"],
+                    job["radius"],
+                    g["row_px"] - g["top"],
+                    g["col_px"] - g["left"],
+                )
+                # drop the padding: it was only needed as the LBP neighbourhood of the border pixels.
+                # The patch mask is applied to the histograms (and raw features) later, the codes are unmasked.
+                return np.ascontiguousarray(
+                    padded_codes[g["top"] : g["top"] + g["dim0"], g["left"] : g["left"] + g["dim1"]]
+                )
 
-            # assert lbp_results.dtype == _features_dtype
+            codes = _run_job_with_cache(job, caller, job_hist, patchsize, patch_mask_chunk, compute_codes)
 
-            img_data_shm.close()
+            raw_name = job.get("raw_output_shm_name")
+            if isinstance(raw_name, str) and raw_name:
+                if codes is None:
+                    log.warning(f"{caller}: job {jobname}: raw features are not available when using cached results")
+                else:
+                    if patch_mask_chunk is not None:
+                        # same as the CPU patch-masked implementation: codes of excluded patches are 0
+                        keep = np.zeros(codes.shape, dtype=bool)
+                        nrows_px = patch_mask_chunk.shape[0] * patchsize
+                        ncols_px = patch_mask_chunk.shape[1] * patchsize
+                        keep[:nrows_px, :ncols_px] = np.repeat(
+                            np.repeat(patch_mask_chunk != 0, patchsize, 0), patchsize, 1
+                        )
+                        codes = np.where(keep, codes, 0)
+                    raw = _shm_array(stack, raw_name, (h, w, job["total_raw_nfeatures"]), _raw_features_dtype)
+                    rows_px = slice(g["row_px"], g["row_px"] + g["dim0"])
+                    cols_px = slice(g["col_px"], g["col_px"] + g["dim1"])
+                    raw[rows_px, cols_px, job["raw_output_dimension"]] = codes
+    except Exception:
+        log.exception(f"{caller}: job {jobname}({pid}): exception! Aborting execution.")
+        raise
 
-            # group lbp results in the chunk patch-wise
-            # print(f'{job_chunk_raw_features.shape = } {lbp_results.shape = } {(padding_top, padding_bottom, padding_left, padding_right) = }') DEBUG
-            if job_chunk_raw_features is not None:
-                np.copyto(job_chunk_raw_features, lbp_results)
-
-            # compute histograms for patches inside the current chunk
-            for patch_i in range(chunk_dim_0_patches):
-                for patch_j in range(chunk_dim_1_patches):
-
-                    if using_patch_mask and patch_mask_chunk[patch_i, patch_j] == 0:
-                        job_chunk_histogram[patch_i, patch_j, :] = 0
-                        continue
-
-                    curr_patch_lbp_results = get_patch(lbp_results, patchsize, patch_i, patch_j)
-
-                    curr_patch_hist = np.bincount(curr_patch_lbp_results.flat, minlength=job_nfeatures)
-
-                    job_chunk_histogram[patch_i, patch_j, :] = curr_patch_hist
-
-            if using_patch_mask:
-                patch_mask_shm.close()
-
-            # don't overwrite the grouped cache if it exists and
-            # we just recalculated LBP to save raw codes cache
-            if tmp_fpath and cached_result_mm is None:
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath), exist_ok=True)
-                    np.save(tmp_fpath, job_chunk_histogram)
-                except:
-                    log.warning(
-                        f"run_cuda_fastlbp: worker {jobname}({pid}): computation successful, but cannot save tmp file"
-                    )
-
-            # save raw lbp features as reusable cache for subsequent runs
-            if tmp_fpath_pixel:
-                try:
-                    os.makedirs(os.path.dirname(tmp_fpath_pixel), exist_ok=True)
-                    np.save(tmp_fpath_pixel, lbp_results)
-                except:
-                    log.warning(
-                        f"run_cuda_fastlbp: worker {jobname}({pid}): computation successful, but cannot save pixel tmp file"
-                    )
-
-        output_shm.close()
-
-        log.info(f"run_cuda_fastlbp: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
-    except Exception as e:
-        log.error(f"run_cuda_fastlbp: worker {jobname}({pid}): exception! Aborting execution.")
-        log.error(e, exc_info=True)
-
+    log.info(f"{caller}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
     return 0

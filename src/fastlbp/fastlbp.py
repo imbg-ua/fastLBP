@@ -1,18 +1,19 @@
-import atexit
+import hashlib
 import logging
+import numbers
 import os
 import time
 from collections import namedtuple
+from collections.abc import Iterable
+from contextlib import contextmanager
 from multiprocessing import Pool, shared_memory
-from typing import Iterable, Literal, Union
 
 import numpy as np
 import pandas as pd
 import psutil
 from numpy.typing import ArrayLike, NDArray
-from pandas import DataFrame
 
-from .common import _features_dtype
+from .common import _features_dtype, _raw_features_dtype
 from .utils import (
     cleanup_shared_memory,
     int_verbosity_to_logger_level,
@@ -20,28 +21,33 @@ from .utils import (
 )
 from .workers import (
     __chunked_worker_fastlbp,
+    __cuda_worker_fastlbp,
     __single_patch_fastlbp_worker,
     __worker_fastlbp,
 )
 
-logging.basicConfig()
 log = logging.getLogger("fastlbp")
+
+# Libraries should not configure the root logger (`logging.basicConfig`).
+# Attach a handler to the fastlbp logger only, so that `verbosity` works out of the box.
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+    log.addHandler(_handler)
+    log.propagate = False
 
 DEFAULT_LEVEL = logging.WARNING
 
 log.setLevel(DEFAULT_LEVEL)
 
+FastlbpResult = namedtuple("FastlbpResult", "output_abspath, patch_mask")
+
+
 #####
 # MISC ROUTINES FOR INTERNAL USAGE
 
 
-def __register_cleanup(log, shm_segments):
-    atexit.register(cleanup_shared_memory, log, shm_segments)
-
-
 def __create_pipeline_hash(method_name, *pipeline_params):
-    import hashlib
-
     from . import __version__
 
     s = __version__ + ";" + method_name + ";" + (";".join([str(p) for p in pipeline_params]))
@@ -58,123 +64,83 @@ def __sanitize_outfile_name(outfile_name):
     return outfile_name + ".npy"
 
 
-def __get_output_dir(path: str | None = None):
-    return "data/out" if path is None else path
-
-
-def __get_tmp_dir(pipeline_name, path: str | None = None):
-    tmp_savedir = "data/tmp/" if path is None else path
-    return os.path.join(tmp_savedir, pipeline_name)
-
-
-def __get_tmp_dir_explicit(pipeline_name, path: str):
-    return os.path.join(path, pipeline_name)
-
-
 def is_cuda_available() -> bool:
-    """Return True if the compiled CUDA extension is importable."""
+    """
+    Return True if fastlbp was built with CUDA support **and** a CUDA device is usable.
+
+    See also `cuda_build_available()`.
+    """
+    try:
+        from ._lbp_gpu import cuda_device_count
+
+        return cuda_device_count() > 0
+    except ImportError:
+        return False
+
+
+def cuda_build_available() -> bool:
+    """Return True if the compiled CUDA extension is present (regardless of whether a GPU is present)."""
     try:
         from ._lbp_gpu import cuda_lbp  # noqa: F401
 
         return True
-    except Exception:
+    except ImportError:
         return False
 
 
-def __check_existing_result_on_disk(
-    outdir: str, outfile_name: str, caller: str = "run_fastlbp", pipeline_hash: str = "", overwrite_output: bool = False
-):
-    res_outdir = outdir if outdir else os.getcwd()
-    output_fpath = os.path.join(res_outdir, outfile_name)
-    output_abspath = os.path.abspath(output_fpath)
-    try:
-        if os.path.exists(output_fpath) and not overwrite_output:
-            log.error(
-                f"{caller}({pipeline_hash}): overwrite_output is False and output file {output_abspath} already exists. Aborting."
-            )
-            return FastlbpResult(output_abspath, None)
+def __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask=None, img_patch_mask=None):
+    """Validate common pipeline arguments. Returns a (h, w, c) view of the image."""
+    if not isinstance(img_data, np.ndarray):
+        raise TypeError(f"img_data must be a numpy array, got {type(img_data).__name__}")
+    if img_data.ndim not in (2, 3):
+        raise ValueError(f"img_data must have shape (h, w) or (h, w, c), got {img_data.shape}")
+    if img_data.dtype != np.uint8:
+        raise TypeError(f"img_data must have dtype uint8, got {img_data.dtype}")
+    if len(radii_list) == 0:
+        raise ValueError("radii_list must not be empty")
+    if len(radii_list) != len(npoints_list):
+        raise ValueError(
+            f"radii_list and npoints_list must have the same length, got {len(radii_list)} and {len(npoints_list)}"
+        )
+    if any(int(p) < 1 for p in npoints_list):
+        raise ValueError("all npoints must be positive")
+    if any(float(r) <= 0 for r in radii_list):
+        raise ValueError("all radii must be positive")
+    if int(patchsize) != patchsize or patchsize < 1:
+        raise ValueError(f"patchsize must be a positive integer, got {patchsize}")
 
-        os.makedirs(res_outdir, exist_ok=True)
-        if not os.access(res_outdir, os.W_OK):
-            log.error(
-                f"{caller}({pipeline_hash}): output dir {os.path.dirname(output_abspath)} is not writable. Aborting."
-            )
-            return FastlbpResult(output_abspath, None)
-    except:
-        log.error(f"{caller}({pipeline_hash}): error accessing output dir {os.path.dirname(output_abspath)}. Aborting.")
-        return FastlbpResult(output_abspath, None)
+    if img_data.ndim == 2:
+        img_data = img_data[:, :, None]
 
-    return None
-
-
-def __create_patch_mask_shm(
-    nprows: int,
-    npcols: int,
-    patchsize: int,
-    mask_method: str,
-    pipeline_hash: str,
-    img_mask: np.ndarray = None,
-    img_patch_mask: np.ndarray = None,
-    caller: str = "run_fastlbp",
-):
-    """
-    We won't compute a patch if it has at least one pixel is ignored in img_mask.
-    EVERY feature for this patch will be zero.
-    Thus it is sensible to store a patch-wise mask, not the whole image mask.
-    This behavior might change in the future.
-
-    e.g. 'exclude whole patch if at least 1 zero' vs 'include whole patch if at least 1 non-zero'
-    """
-
-    patch_mask_shm = None  # per patch mask
-    patch_mask_shape = (nprows, npcols)
+    h, w = img_data.shape[:2]
+    if h < patchsize or w < patchsize:
+        raise ValueError(f"image of size {(h, w)} is smaller than a single patch of size {patchsize}")
 
     if img_mask is not None:
-        log.info(f"{caller}({pipeline_hash}): using image mask.")
-        patch_mask = patchify_image_mask(img_mask, patchsize, edit_img_mask=False, method=mask_method)
-        assert patch_mask.shape == patch_mask_shape
+        if img_mask.shape != img_data.shape[:2]:
+            raise ValueError(f"img_mask shape {img_mask.shape} does not match image shape {img_data.shape[:2]}")
+        if img_mask.dtype != np.uint8:
+            raise TypeError(f"img_mask must have dtype uint8, got {img_mask.dtype}")
 
-        patch_mask_shm = shared_memory.SharedMemory(create=True, size=patch_mask.nbytes)
-        patch_mask_np = np.ndarray(patch_mask_shape, dtype=np.uint8, buffer=patch_mask_shm.buf)
-        np.copyto(patch_mask_np, patch_mask, casting="no")
+    if img_patch_mask is not None:
+        expected = (h // patchsize, w // patchsize)
+        if img_patch_mask.shape != expected:
+            raise ValueError(f"img_patch_mask shape {img_patch_mask.shape} does not match {expected}")
 
-        log.info(
-            f"{caller}({pipeline_hash}): pixel mask converted to patch mask. Created shared memory for patch mask."
-        )
-
-        return patch_mask, patch_mask_shm
-
-    elif img_patch_mask is not None:
-        log.info(f"{caller}({pipeline_hash}): using patch mask.")
-        patch_mask = img_patch_mask
-
-        assert patch_mask.shape == patch_mask_shape
-
-        patch_mask_shm = shared_memory.SharedMemory(create=True, size=patch_mask.nbytes)
-        patch_mask_np = np.ndarray(patch_mask_shape, dtype=np.uint8, buffer=patch_mask_shm.buf)
-        np.copyto(patch_mask_np, patch_mask, casting="no")
-
-        log.info(f"{caller}({pipeline_hash}): patch mask copied into shared memory region.")
-
-        return patch_mask, patch_mask_shm
-
-    return None
+    return img_data
 
 
 def __log_fastlbp_setup(caller: str, **setup_kwargs):
-
-    passed_args_str = " ".join([f"{k}={v} " for k, v in setup_kwargs.items()])
-
     log.info(f"{caller}: params:")
-    if "savefile" in setup_kwargs.keys():
+    if setup_kwargs.get("savefile"):
         log.info("fastLBP is running in disk mode")
-    log.info(f"{passed_args_str}")
+    log.info(" ".join([f"{k}={v}" for k, v in setup_kwargs.items()]))
 
 
-def __get_optimal_ncpus(ncpus: int = -1) -> None:
-
-    assert ncpus >= -1
-    max_ncpus = psutil.cpu_count(logical=False)
+def __get_optimal_ncpus(ncpus: int = -1) -> int:
+    if ncpus == 0 or ncpus < -1:
+        raise ValueError(f"ncpus must be a positive integer or -1, got {ncpus}")
+    max_ncpus = psutil.cpu_count(logical=False) or os.cpu_count() or 1
 
     if ncpus > max_ncpus:
         log.warning(
@@ -188,125 +154,193 @@ def __get_optimal_ncpus(ncpus: int = -1) -> None:
     return ncpus
 
 
-def __get_optimal_ram(max_ram=None) -> None:
-
+def __get_optimal_ram(max_ram=None):
     if max_ram is not None:
         log.warning("max_ram parameter is currently ignored!")
-
     return max_ram
 
 
-# TODO: test if works as intended
-def __unlink_and_close_shms(*shms_to_cleanup) -> None:
-    for shm in shms_to_cleanup:
-        if shm is not None:
-            shm.unlink()
-            shm.close()
+def __check_output_destination(savefile: str, caller: str, pipeline_hash: str, overwrite_output: bool):
+    """
+    Return (output_abspath, early_result). `early_result` is not None if the pipeline must not run.
+    """
+    outdir, outfile_name = os.path.dirname(savefile), __sanitize_outfile_name(os.path.basename(savefile))
+    res_outdir = outdir if outdir else os.getcwd()
+    output_abspath = os.path.abspath(os.path.join(res_outdir, outfile_name))
+
+    if os.path.exists(output_abspath) and not overwrite_output:
+        log.error(
+            f"{caller}({pipeline_hash}): overwrite_output is False and output file {output_abspath} already exists. "
+            "Aborting."
+        )
+        return output_abspath, FastlbpResult(output_abspath, None)
+
+    try:
+        os.makedirs(res_outdir, exist_ok=True)
+    except OSError as e:
+        log.error(f"{caller}({pipeline_hash}): error creating output dir {res_outdir}: {e}. Aborting.")
+        return output_abspath, FastlbpResult(output_abspath, None)
+
+    if not os.access(res_outdir, os.W_OK):
+        log.error(f"{caller}({pipeline_hash}): output dir {res_outdir} is not writable. Aborting.")
+        return output_abspath, FastlbpResult(output_abspath, None)
+
+    return output_abspath, None
 
 
-def __generate_jobs_dataframe(
-    index_params: list, index_names: list[str], fastlbp_method: str = "standard"
-) -> pd.DataFrame:
+class __SharedArrays:
+    """Creates numpy arrays in shared memory and unlinks all of them on exit (also on errors)."""
 
-    jobs_index = pd.MultiIndex.from_product(index_params, names=index_names)
+    def __init__(self):
+        self.segments: list[shared_memory.SharedMemory] = []
 
-    # create a list of jobs
-    jobs = pd.DataFrame(
-        index=jobs_index,
-        columns=[
-            "channel",
-            "radius",
-            "img_name",
-            "label",
-            "npoints",
-            "patchsize",
-            "img_shm_name",
-            "img_pixel_dtype",
-            "img_shape_0",
-            "img_shape_1",
-            "img_shape_2",
-            "output_shm_name",
-            "output_offset",
-        ],
-    )  # essential columns used in all fastlbp versions
+    def create(self, shape, dtype, copy_from: np.ndarray | None = None):
+        nbytes = max(int(np.prod(shape)) * np.dtype(dtype).itemsize, 1)
+        shm = shared_memory.SharedMemory(create=True, size=nbytes)
+        self.segments.append(shm)
+        arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+        if copy_from is None:
+            arr.fill(0)
+        else:
+            np.copyto(arr, copy_from, casting="no")
+        return shm, arr
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        cleanup_shared_memory(log, self.segments)
+        return False
+
+
+@contextmanager
+def __verbosity(verbosity: int):
+    log.setLevel(int_verbosity_to_logger_level(verbosity))
+    try:
+        yield
+    finally:
+        log.setLevel(DEFAULT_LEVEL)
+
+
+def __patch_mask_from_inputs(nprows, npcols, patchsize, mask_method, img_mask, img_patch_mask):
+    """Convert the user-provided masks to a uint8 patch mask (or None)."""
+    if img_mask is not None:
+        log.info("using image mask: converting it to a patch mask")
+        patch_mask = patchify_image_mask(img_mask, patchsize, edit_img_mask=False, method=mask_method)
+    elif img_patch_mask is not None:
+        log.info("using patch mask")
+        patch_mask = np.asarray(img_patch_mask)
+    else:
+        return None
+    assert patch_mask.shape == (nprows, npcols)
+    return np.ascontiguousarray(patch_mask, dtype=np.uint8)
+
+
+def __jobs_from_product(levels: dict, radii_list, npoints_list, nfeatures_per_channel: int) -> pd.DataFrame:
+    """
+    Create the jobs DataFrame indexed by the cartesian product of `levels` (an ordered dict name -> values).
+    `levels` must start with 'channel' and 'radius'. Fills channel, radius, npoints and output_offset.
+    """
+    names = list(levels.keys())
+    assert names[:2] == ["channel", "radius"]
+    positions = pd.MultiIndex.from_product([range(len(v)) for v in levels.values()])
+    level_values = {
+        name: [values[i] for i in positions.get_level_values(k)] for k, (name, values) in enumerate(levels.items())
+    }
+
+    jobs = pd.DataFrame(index=pd.MultiIndex.from_arrays(list(level_values.values()), names=names))
+    radius_pos = positions.get_level_values(1).to_numpy()
+    radius_offsets = np.concatenate([[0], np.cumsum(np.asarray(npoints_list) + 2)[:-1]])
+
+    jobs["channel"] = np.asarray(level_values["channel"])
+    jobs["radius"] = np.asarray(radii_list)[radius_pos]
+    jobs["radius_index"] = radius_pos
+    jobs["npoints"] = np.asarray(npoints_list)[radius_pos]
+    jobs["output_offset"] = jobs["channel"].to_numpy() * nfeatures_per_channel + radius_offsets[radius_pos]
     return jobs
 
 
-def __fill_in_channel_features_offset_in_jobs_df(
-    jobs: pd.DataFrame, channel_list: list, columns_to_replicate_for_channels: dict, nfeatures_cumsum: np.ndarray
-) -> None:
-    nfeatures_per_channel = nfeatures_cumsum[-1]
-    channel_output_offset = 0
-    for c in channel_list:
-        jobs.loc[c, "channel"] = c
-
-        for col_name, col_val in columns_to_replicate_for_channels.items():
-            jobs.loc[c, col_name] = col_val
-
-        jobs.loc[c, "output_offset"] = channel_output_offset + np.hstack([[0], nfeatures_cumsum[:-1]])
-        channel_output_offset += nfeatures_per_channel
-
-
-def __fill_in_cache_dir_in_jobs_df(
-    jobs: pd.DataFrame, pipeline_name: str, cache_dir: str, job_label_colname: str, colname: str
-) -> None:
-
-    assert job_label_colname in jobs.columns
-
-    # if cache_dir is set, save cached lbp results
-    if cache_dir is not None:
-        base_tmp_path = __get_tmp_dir_explicit(pipeline_name, cache_dir)
-        jobs[colname] = jobs.apply(
-            lambda row: os.path.join(base_tmp_path, row[job_label_colname]) + ".npy", axis="columns"
-        )
-    else:
+def __fill_in_cache_paths(jobs, colname, label_colname, pipeline_name, cache_dir):
+    if cache_dir is None:
         jobs[colname] = ""
+    else:
+        base = os.path.join(cache_dir, pipeline_name)
+        jobs[colname] = [os.path.join(base, label) + ".npy" for label in jobs[label_colname]]
 
 
-def __fill_in_cache_dirs_in_jobs_df(
-    jobs: pd.DataFrame, pipeline_name: str, cache_dirs: Iterable, jobs_label_colnames: Iterable, colnames: Iterable
-) -> None:
-
-    assert len(cache_dirs) == len(jobs_label_colnames) == len(colnames)
-
-    for idx, cache_dir in enumerate(cache_dirs):
-        job_label_colname = jobs_label_colnames[idx]
-        colname = colnames[idx]
-        __fill_in_cache_dir_in_jobs_df(jobs, pipeline_name, cache_dir, job_label_colname, colname)
+def __fill_in_image_shm(jobs, input_img_shm, input_img_np):
+    jobs["img_shm_name"] = input_img_shm.name
+    jobs["img_pixel_dtype"] = input_img_np.dtype  # note: always uint8
+    jobs["img_shape_0"] = input_img_np.shape[0]  # nchannels
+    jobs["img_shape_1"] = input_img_np.shape[1]  # h
+    jobs["img_shape_2"] = input_img_np.shape[2]  # w
 
 
-def __dump_jobs_df_to_csv(jobs: pd.DataFrame, jobs_csv_savefile: str) -> None:
-    jobs_csv_savedir = os.path.dirname(jobs_csv_savefile)
-    if jobs_csv_savedir:
-        os.makedirs(jobs_csv_savedir, exist_ok=True)
-    jobs.to_csv(jobs_csv_savefile)
+def __finalize_jobs(jobs: pd.DataFrame, jobs_csv_savefile: str | None, caller: str, t: float) -> pd.DataFrame:
+    # Sort jobs starting from the longest ones, i.e. from larger radii to smaller ones.
+    # `level=1` values are radii
+    jobs = jobs.sort_index(level=1, ascending=False, sort_remaining=False)
+
+    if jobs_csv_savefile is not None:
+        jobs_csv_savedir = os.path.dirname(jobs_csv_savefile)
+        if jobs_csv_savedir:
+            os.makedirs(jobs_csv_savedir, exist_ok=True)
+        jobs.to_csv(jobs_csv_savefile)
+
+    log.info(f"{caller}: creating a list of jobs took {time.perf_counter()-t:.5g}s")
+    log.info(f"{caller}: jobs:\n{jobs.head()}")
+    log.info(f"Jobs DataFrame shape: {jobs.shape}")
+    assert jobs.isna().sum().sum() == 0
+    return jobs
 
 
-## chunked fastlbp helper functions
+def __run_jobs(worker, jobs: pd.DataFrame, ncpus: int):
+    if ncpus == 1:
+        # no need to spawn processes; also gives readable tracebacks
+        return [worker(row) for row in jobs.iterrows()]
+    with Pool(ncpus) as pool:
+        return pool.map(func=worker, iterable=jobs.iterrows(), chunksize=1)
 
 
-def __get_chunk_origins_and_shapes(
-    nprows: int, npcols: int, patchsize: int, chunksize: int
-) -> tuple[int, int, int, int]:
-    n_chunk_rows = nprows // chunksize
-    n_chunk_cols = npcols // chunksize
-    row_chunk_indices, col_chunk_indices = np.arange(n_chunk_rows), np.arange(n_chunk_cols)
+def __chunk_grid(h: int, w: int, nprows: int, npcols: int, patchsize: int, chunksize: int | None):
+    """Return row/col chunk indices and their pixel sizes."""
+    if chunksize is None:
+        return [0], [0], [h], [w], max(nprows, npcols)
 
-    row_chunk_dims = np.full(n_chunk_rows, patchsize * chunksize)
-    col_chunk_dims = np.full(n_chunk_cols, patchsize * chunksize)
+    if int(chunksize) != chunksize or chunksize < 1:
+        raise ValueError(f"chunksize must be a positive integer, got {chunksize}")
 
-    remaining_pixels_rows = (nprows % chunksize) * patchsize
-    if remaining_pixels_rows > 0:
-        row_chunk_indices = np.append(row_chunk_indices, [n_chunk_rows])
-        row_chunk_dims = np.append(row_chunk_dims, [remaining_pixels_rows])
+    def axis(npatches):
+        n_full = npatches // chunksize
+        indices = list(range(n_full))
+        dims = [patchsize * chunksize] * n_full
+        remaining = (npatches % chunksize) * patchsize
+        if remaining > 0:
+            indices.append(n_full)
+            dims.append(remaining)
+        return indices, dims
 
-    remaining_pixels_cols = (npcols % chunksize) * patchsize
-    if remaining_pixels_cols > 0:
-        col_chunk_indices = np.append(col_chunk_indices, [n_chunk_cols])
-        col_chunk_dims = np.append(col_chunk_dims, [remaining_pixels_cols])
+    row_idx, row_dims = axis(nprows)
+    col_idx, col_dims = axis(npcols)
+    return row_idx, col_idx, row_dims, col_dims, chunksize
 
-    return row_chunk_indices, col_chunk_indices, row_chunk_dims, col_chunk_dims
+
+def __fill_in_chunk_columns(jobs, row_chunk_indices, col_chunk_indices, row_chunk_dims, col_chunk_dims):
+    r = jobs.index.get_level_values("chunk_origin_0").to_numpy()
+    c = jobs.index.get_level_values("chunk_origin_1").to_numpy()
+    row_dims = dict(zip(row_chunk_indices, row_chunk_dims))
+    col_dims = dict(zip(col_chunk_indices, col_chunk_dims))
+    jobs["chunk_origin_0"] = r.astype("uint32")
+    jobs["chunk_origin_1"] = c.astype("uint32")
+    jobs["chunk_dim_0"] = np.array([row_dims[x] for x in r], dtype="uint32")
+    jobs["chunk_dim_1"] = np.array([col_dims[x] for x in c], dtype="uint32")
+
+
+def __chunk_label(prefix: str, row) -> str:
+    return (
+        f"{prefix}_chunk_origin{row['chunk_origin_0']}-{row['chunk_origin_1']}"
+        f"_chunk_dim{row['chunk_dim_0']}-{row['chunk_dim_1']}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}"
+    )
 
 
 #####
@@ -325,58 +359,43 @@ def get_radii(n: int = 15) -> list[float]:
 
 def get_radii_exp(n: int = 15, a: float = 1.499, b: float = 1.327) -> list[float]:
     """
-    Get a default exponential radii progression list.
+    Get an exponential radii progression: `round(a * b**x)` for x in range(n).
 
-    The formula is `round(1.499*1.327**(float(x)))`.
-    It was coined by Ben in his initial lbp pipeline.
+    The default is `round(1.499*1.327**(float(x)))`, coined by Ben in his initial lbp pipeline.
     """
-    radius_list = [round(a * b ** (float(x))) for x in range(0, n)]
-    return radius_list
+    return [round(a * b ** (float(x))) for x in range(0, n)]
 
 
 def get_radii_linear(n: int = 15, a: float = 1, b: float = 1) -> list[float]:
-    """
-    Get a standard sequence of radii.
-
-    The formula is `round(1.499*1.327**(float(x)))`.
-    It was coined by Ben in his initial lbp pipeline.
-    """
-    radius_list = [round(a + b * float(x)) for x in range(0, n)]
-    return radius_list
+    """Get a linear radii progression: `round(a + b*x)` for x in range(n)."""
+    return [round(a + b * float(x)) for x in range(0, n)]
 
 
 def get_radii_power(n: int = 15, a: float = 1, b: float = 1, c: float = 2) -> list[float]:
-    """
-    Get a standard sequence of radii.
-
-    The formula is `round(1.499*1.327**(float(x)))`.
-    It was coined by Ben in his initial lbp pipeline.
-    """
-    radius_list = [round(a + b * float(x) ** c) for x in range(0, n)]
-    return radius_list
+    """Get a power radii progression: `round(a + b * x**c)` for x in range(n)."""
+    return [round(a + b * float(x) ** c) for x in range(0, n)]
 
 
-def get_p_for_r(r: Union[float, int, Iterable[Union[float, int]]]) -> NDArray:
+def get_p_for_r(r: float | int | Iterable[float | int]) -> NDArray:
     """
     Get a standard value of npoints for a single radius or a list of npoints for a list of radii.
 
-    The formula is `np.ceil(2*np.pi*r).astype('int')`
+    The formula is `np.ceil(2*np.pi*r).astype('int')`.
+    Always returns a 1d array (of length 1 for a scalar input).
     """
-    if isinstance(r, str):
-        raise TypeError()
-    if isinstance(r, Iterable):
-        r = np.asarray(r)
-    elif isinstance(r, float) or isinstance(r, int):
+    if isinstance(r, (str, bytes)):
+        raise TypeError(f"radius must be a number or an iterable of numbers, got {r!r}")
+    if isinstance(r, numbers.Real) or (isinstance(r, np.ndarray) and r.ndim == 0):
         r = np.array([r])
+    elif isinstance(r, Iterable):
+        r = np.asarray(r)
     else:
-        raise TypeError()
+        raise TypeError(f"radius must be a number or an iterable of numbers, got {type(r).__name__}")
     return np.ceil(2 * np.pi * r).astype("int")
 
 
 #####
 # PIPELINE METHODS
-
-FastlbpResult = namedtuple("FastlbpResult", "output_abspath, patch_mask")
 
 
 def run_fastlbp(
@@ -396,7 +415,7 @@ def run_fastlbp(
     histograms_cache_dir: str | None = None,
     lbp_codes_cache_dir: str | None = None,
     verbosity: int = 1,
-) -> Union[FastlbpResult, np.array]:
+) -> FastlbpResult | np.ndarray:
     """
     Run multiradii multichannel FastLBP feature extraction.
 
@@ -408,9 +427,6 @@ def run_fastlbp(
 
     An Nth lbp run consists of computing lbp codes (with parameters R_N and P_N) for each image pixel;
     and then computing a histogram of lbp codes for each (patchsize, patchsize) patch of the image.
-
-    `run_fastlbp` tries to cache and use cached lbp results.
-    Cache id is img_data.shape, img_name, and patchsize.
 
     Computation starts with the heaviest jobs (largest radii) and ends with quickest ones.
 
@@ -435,255 +451,134 @@ def run_fastlbp(
     the function will downscale it to a patch mask using specified `mask_method`
     and then compute for included patches only.
 
-    `mask_method`: optional, default is 'any'. Use 'any' to include a patch if at least one its pixel is nonzero in `img_mask`.
-    Use 'all' to include a patch only if all its pixels are nonzero in `img_mask`. See `utils.patchify_image_mask()` for details.
+    `img_patch_mask`: optional, np.array of size (h//patchsize, w//patchsize). Used if `img_mask` is None.
 
-    `max_ram`: ignored, not implemented. Will be implemented in the next version.
+    `mask_method`: optional, default is 'any'. Use 'any' to include a patch if at least one its pixel is nonzero in
+    `img_mask`. Use 'all' to include a patch only if all its pixels are nonzero in `img_mask`.
+    See `utils.patchify_image_mask()` for details.
+
+    `max_ram`: ignored, not implemented.
 
     `img_name`: default "img". Human-friendly name to use in cache and to show in logs
 
-    `img_name_pixel_cache`: default "img_pixel_cache". Name to use for LBP cache before grouping into patches.
-    Thereby the name must not contain the patch size in for correct caching across multiple patch sizes.
+    `savefile`: default "" (in-memory mode). If set, the features are saved to this .npy file
+    and `FastlbpResult(output_abspath, patch_mask)` is returned.
 
-    `outfile_name`: default 'lbp_features.npy'. Name of an output file. The final path is `'./data/out/{outfile_name}.npy'`.
-    You cannot change the path yet, I am sorry :(
+    `overwrite_output`: default False. Abort fastlbp if False and `savefile` already exists.
 
-    `save_intermediate_results`: bool | str, default True. Path to the cached results folder. `True` will save the cache in the working dir. This is espetially useful if computation
-    got interrupted; cache allows to continue the process from the latest successful job.
-    Another usecase is when you need more radii and want to compute only the new ones.
+    `jobs_csv_savefile`: optional path to dump the list of jobs as csv (for debugging).
 
-    `overwrite_output`: default False. Abort fastlbp if False and output file already exists.
+    `histograms_cache_dir`: optional directory to cache per-job patch histograms. If the computation
+    is interrupted, cache allows to continue from the latest successful job. Another use case is when you need
+    more radii and want to compute only the new ones.
+    Cache id is img_data.shape, img_name, patchsize and mask settings (not the image contents!).
+
+    `lbp_codes_cache_dir`: optional directory to cache per-pixel LBP codes (can be reused with other patch sizes).
+
+    `verbosity`: 1 (warnings only, default) .. 4 (debug).
 
     ## Returns:
 
-    `FastlbpResult(output_abspath, patch_mask)`
+    If `savefile` is empty: np.array of shape (h//patchsize, w//patchsize, nfeatures) and dtype=np.uint32.
 
-    `output_abspath`: str, an absolute path to the .npy file containing np.array of shape
-    (h//patchsize, w//patchsize, nfeatures) with dtype=np.uint16
+    Otherwise `FastlbpResult(output_abspath, patch_mask)`:
 
-    `patch_mask`: np.array of shape (h//patchsize, w//patchsize) and dtype=np.uint8.
+    `output_abspath`: str, an absolute path to the .npy file containing the features.
+
+    `patch_mask`: np.array of shape (h//patchsize, w//patchsize) and dtype=np.uint8 or None.
     Contains 1 for computed patches and 0 for excluded.
-    This will equal to `utils.patchify_image_mask(img_mask, patchsize, edit_img_mask=False, method=mask_method)`
-
     """
+    caller = "run_fastlbp"
+    with __verbosity(verbosity):
+        img_data = __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask, img_patch_mask)
+        t = time.perf_counter()
+        log.info(f"{caller}: initial setup...")
 
-    logger_level = int_verbosity_to_logger_level(verbosity)
-    log.setLevel(logger_level)
+        img_name = __sanitize_img_name(img_name)
 
-    # validate params and prepare a pipeline
-    assert len(radii_list) == len(npoints_list)
-    assert len(img_data.shape) in [2, 3]
-    assert img_data.dtype == np.uint8
+        # this way pipelines with different ncpus/radii/npoints can reuse tmp files
+        # if patchsize, img name and version are the same
+        mask_tag = "mask" if img_mask is not None else "no_mask"
+        mask_method_tag = mask_method if img_mask is not None else ""
+        pipeline_hash = __create_pipeline_hash("fastlbp", [str(img_data.shape), patchsize, mask_tag, mask_method_tag])
+        # NOTE: both caches live under `pipeline_name` (which includes the patch size). LBP codes computed
+        # with a patch mask depend on the patch size, so they cannot be shared across patch sizes.
+        pipeline_name = f"{img_name}-fastlbp-{pipeline_hash}"
+        caller = f"{caller}({pipeline_hash})"
 
-    if len(img_data.shape) == 2:
-        img_data = img_data[:, :, None]
-
-    if img_mask is not None:
-        assert img_mask.shape == img_data.shape[:2]
-        assert img_mask.dtype == np.uint8
-
-    t = time.perf_counter()
-
-    log.info("run_fastlbp: initial setup...")
-
-    img_name = __sanitize_img_name(img_name)
-    outdir, outfile_name = os.path.dirname(savefile), os.path.basename(savefile)
-
-    if outfile_name:
-        outfile_name = __sanitize_outfile_name(outfile_name)
-
-    # data_hash = hashlib.sha1(img_data.data).hexdigest()
-
-    # this way pipelines with different ncpus/radii/npoints can reuse tmp files if patchsize, img name and version are the same
-    pipeline_hash = __create_pipeline_hash(
-        "fastlbp",
-        [
-            str(img_data.shape),
-            patchsize,
-            "mask" if img_mask is not None else "no_mask",
-            mask_method if img_mask is not None else "",
-        ],
-    )
-
-    # pixel cache consists of LBP codes before they are grouped into histograms
-    # therefore it is invariant to the patch size parameter and
-    # requires a separate hash that does not depend on patch size
-    pipeline_hash_lbp_codes = __create_pipeline_hash(
-        "fastlbp-chunked",
-        [
-            str(img_data.shape),
-            "mask" if img_mask is not None else "no_mask",
-            mask_method if img_mask is not None else "",
-        ],
-    )
-
-    pipeline_name = f"{img_name}-fastlbp-{pipeline_hash}"
-    pipeline_name_lbp_codes = f"{img_name}-fastlbp-chunked-{pipeline_hash_lbp_codes}"
-
-    __log_fastlbp_setup(
-        caller="run_fastlbp",
-        img_data_shape=img_data.shape,
-        radii_list=radii_list,
-        npoints_list=npoints_list,
-        patchsize=patchsize,
-        ncpus=ncpus,
-        max_ram=max_ram,
-        img_name=img_name,
-        histograms_cache_dir=histograms_cache_dir,
-        lbp_codes_cache_dir=lbp_codes_cache_dir,
-        savefile=savefile,
-        pipeline_hash=pipeline_hash,
-        pipeline_hash_lbp_codes=pipeline_hash_lbp_codes,
-    )
-
-    ncpus = __get_optimal_ncpus(ncpus)
-    max_ram = __get_optimal_ram(max_ram)
-
-    if savefile:
-        calculated_lbp = __check_existing_result_on_disk(
-            outdir, outfile_name, caller="run_fastlbp", pipeline_hash=pipeline_hash, overwrite_output=overwrite_output
+        __log_fastlbp_setup(
+            caller,
+            img_data_shape=img_data.shape,
+            radii_list=radii_list,
+            npoints_list=npoints_list,
+            patchsize=patchsize,
+            ncpus=ncpus,
+            max_ram=max_ram,
+            img_name=img_name,
+            histograms_cache_dir=histograms_cache_dir,
+            lbp_codes_cache_dir=lbp_codes_cache_dir,
+            savefile=savefile,
         )
-        if calculated_lbp is not None:
-            return calculated_lbp
 
-    log.info(f"run_fastlbp({pipeline_hash}): initial setup took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_fastlbp({pipeline_hash}): creating a list of jobs...")
+        ncpus = __get_optimal_ncpus(ncpus)
+        __get_optimal_ram(max_ram)
 
-    t = time.perf_counter()
+        output_abspath = None
+        if savefile:
+            output_abspath, early = __check_output_destination(savefile, caller, pipeline_hash, overwrite_output)
+            if early is not None:
+                return early
 
-    # method-specific params
+        log.info(f"{caller}: initial setup took {time.perf_counter()-t:.5g}s. Creating a list of jobs...")
+        t = time.perf_counter()
 
-    h, w, nchannels = img_data.shape
-    nprows, npcols = h // patchsize, w // patchsize
-    nfeatures_cumsum = np.cumsum(np.array(npoints_list) + 2)
-    nfeatures_per_channel = nfeatures_cumsum[-1]
-    channel_list = range(nchannels)
+        h, w, nchannels = img_data.shape
+        nprows, npcols = h // patchsize, w // patchsize
+        nfeatures_per_channel = int(np.sum(np.asarray(npoints_list) + 2))
+        total_nfeatures = nfeatures_per_channel * nchannels
 
-    # create a list of jobs
-    jobs = __generate_jobs_dataframe(index_params=[channel_list, radii_list], index_names=["channel", "radius"])
+        jobs = __jobs_from_product(
+            {"channel": range(nchannels), "radius": list(radii_list)}, radii_list, npoints_list, nfeatures_per_channel
+        )
+        jobs["img_name"] = img_name
+        jobs["label"] = [f"{img_name}_c{c}_r{r}_p{p}" for (c, r), p in zip(jobs.index, jobs["npoints"])]
+        jobs["pixel_cache_label"] = [
+            f"{img_name}_lbp_codes_c{c}_r{r}_p{p}" for (c, r), p in zip(jobs.index, jobs["npoints"])
+        ]
+        jobs["patchsize"] = patchsize
+        jobs["total_nfeatures"] = total_nfeatures
+        __fill_in_cache_paths(jobs, "tmp_fpath", "label", pipeline_name, histograms_cache_dir)
+        __fill_in_cache_paths(jobs, "tmp_fpath_pixel", "pixel_cache_label", pipeline_name, lbp_codes_cache_dir)
 
-    jobs["img_name"] = img_name
+        patch_mask = __patch_mask_from_inputs(nprows, npcols, patchsize, mask_method, img_mask, img_patch_mask)
 
-    __fill_in_channel_features_offset_in_jobs_df(
-        jobs, channel_list, {"radius": radii_list, "npoints": npoints_list}, nfeatures_cumsum
-    )
+        with __SharedArrays() as shm:
+            # Channels go first, then h and w, so that each channel is a contiguous 2d array.
+            input_img_shm, input_img_np = shm.create((nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0))
+            patch_mask_shm = None
+            if patch_mask is not None:
+                patch_mask_shm, _ = shm.create(patch_mask.shape, np.uint8, copy_from=patch_mask)
+            features_shm, features = shm.create((nprows, npcols, total_nfeatures), _features_dtype)
 
-    jobs["label"] = jobs.apply(
-        lambda row: f"{img_name}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}", axis="columns"
-    )  # channel and radius are in index
+            __fill_in_image_shm(jobs, input_img_shm, input_img_np)
+            jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
+            jobs["output_shm_name"] = features_shm.name
+            jobs = __finalize_jobs(jobs, jobs_csv_savefile, caller, t)
 
-    img_name_pixel_cache = img_name + "_lbp_codes"
-    jobs["pixel_cache_label"] = jobs.apply(
-        lambda row: f"{img_name_pixel_cache}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}", axis="columns"
-    )  # channel and radius are in index
+            log.info(f"{caller}: start computation")
+            t0 = time.perf_counter()
+            __run_jobs(__worker_fastlbp, jobs, ncpus)
+            log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s. Start saving")
 
-    jobs["patchsize"] = patchsize
+            if savefile:
+                np.save(output_abspath, features)
+                result = FastlbpResult(output_abspath, patch_mask)
+            else:
+                result = features.copy()
+            del features, input_img_np
 
-    __fill_in_cache_dirs_in_jobs_df(
-        jobs,
-        pipeline_name,
-        [histograms_cache_dir, lbp_codes_cache_dir],
-        ["label", "pixel_cache_label"],
-        ["tmp_fpath", "tmp_fpath_pixel"],
-    )
-
-    total_nfeatures = nfeatures_per_channel * len(channel_list)
-    patch_features_shape = (nprows, npcols, total_nfeatures)
-    jobs["total_nfeatures"] = total_nfeatures
-
-    # Prepare contiguous array.
-    # Channels will go first. Then h and w.
-    img_data = np.ascontiguousarray(np.moveaxis(img_data, (0, 1, 2), (1, 2, 0)))
-
-    log.info(f"run_fastlbp({pipeline_hash}): creating shared memory")
-    # create shared memory for input image
-    input_img_shm = shared_memory.SharedMemory(create=True, size=img_data.nbytes)
-
-    shm_segments_to_cleanup = [input_img_shm]
-
-    # copy image to shared memory
-    input_img_np = np.ndarray(img_data.shape, img_data.dtype, input_img_shm.buf)
-    np.copyto(input_img_np, img_data, casting="no")
-
-    # copy mask to shared memory if provided.
-
-    patch_mask_shm_result = __create_patch_mask_shm(
-        nprows, npcols, patchsize, mask_method, pipeline_hash, img_mask, img_patch_mask, caller="run_fastlbp"
-    )
-
-    patch_mask = None
-    patch_mask_shm = None
-
-    if patch_mask_shm_result is not None:
-        patch_mask, patch_mask_shm = patch_mask_shm_result
-        shm_segments_to_cleanup.append(patch_mask_shm)
-
-    # create and initialize shared memory for output
-    patch_features_shm = shared_memory.SharedMemory(
-        create=True, size=(int(np.prod(patch_features_shape)) * np.dtype(_features_dtype).itemsize)
-    )
-
-    shm_segments_to_cleanup.append(patch_features_shm)
-
-    __register_cleanup(log, shm_segments_to_cleanup)
-
-    patch_features = np.ndarray(patch_features_shape, _features_dtype, buffer=patch_features_shm.buf)
-
-    patch_features.fill(0)
-    log.info(f"run_fastlbp({pipeline_hash}): shared memory created")
-
-    jobs["img_shm_name"] = input_img_shm.name
-    jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
-    jobs["img_pixel_dtype"] = input_img_np.dtype  # note: always uint8
-    jobs["img_shape_0"] = input_img_np.shape[0]  # nchannels
-    jobs["img_shape_1"] = input_img_np.shape[1]  # h
-    jobs["img_shape_2"] = input_img_np.shape[2]  # w
-    jobs["output_shm_name"] = patch_features_shm.name
-
-    # Sort jobs starting from the longest ones, i.e. from larger radii to smaller ones.
-    # `level=1` values are radii
-    jobs.sort_index(level=1, ascending=False, inplace=True)
-
-    if jobs_csv_savefile is not None:
-        __dump_jobs_df_to_csv(jobs, jobs_csv_savefile)
-
-    log.info(f"run_fastlbp({pipeline_hash}): creating a list of jobs took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_fastlbp({pipeline_hash}): jobs:")
-    log.info(jobs.head())
-    log.info(f"Jobs DataFrame shape: {jobs.shape}")
-
-    assert jobs.isna().sum().sum() == 0
-
-    # compute
-
-    log.info(f"run_fastlbp({pipeline_hash}): start computation")
-    t0 = time.perf_counter()
-    with Pool(ncpus) as pool:
-        jobs_results = pool.map(func=__worker_fastlbp, iterable=jobs.iterrows())
-    t_elapsed = time.perf_counter() - t0
-    log.info(f"run_fastlbp({pipeline_hash}): computation finished in {t_elapsed:.5g}s. Start saving")
-
-    # save results
-    lbp_result = None
-    output_fpath = os.path.join(outdir, outfile_name)
-    output_abspath = os.path.abspath(output_fpath)
-
-    if savefile:
-        np.save(output_fpath, patch_features)
-    else:
-        lbp_result = patch_features.copy()
-
-    __unlink_and_close_shms(input_img_shm, patch_features_shm, patch_mask_shm)
-
-    log.info(f"run_fastlbp({pipeline_hash}): shared memory unlinked. Goodbye")
-
-    # reset logger to its original level
-    log.setLevel(DEFAULT_LEVEL)
-
-    if savefile:
-        return FastlbpResult(output_abspath, patch_mask)
-    else:
-        return lbp_result
+        log.info(f"{caller}: shared memory unlinked. Goodbye")
+        return result
 
 
 def run_chunked_fastlbp(
@@ -704,306 +599,120 @@ def run_chunked_fastlbp(
     histograms_cache_dir: str | None = None,
     lbp_codes_cache_dir: str | None = None,
     verbosity: int = 1,
-) -> Union[FastlbpResult, np.array]:
+) -> FastlbpResult | np.ndarray:
     """
-    The main idea is to split the image into overlapping chunks that enclose
-    patches with a surrounding padding of the largest radius size.
+    Same as `run_fastlbp`, but the image is split into chunks of (chunksize x chunksize) patches and
+    each worker processes a single (channel, radius, chunk) job.
 
-    verbosity: int, default 1.
-        Choose between 1, 2, 3, 4.
+    Each chunk is padded by `radius + 1` pixels so that the LBP codes at chunk borders are identical
+    to the codes computed on the whole image. This gives better load balancing and lower per-worker memory
+    usage for large images.
+
+    `chunksize`: int, default 20. Chunk size in patches.
+
+    See `run_fastlbp` for the description of other parameters and of the return value.
     """
+    caller = "run_chunked_fastlbp"
+    with __verbosity(verbosity):
+        img_data = __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask, img_patch_mask)
+        t = time.perf_counter()
+        log.info(f"{caller}: initial setup...")
 
-    logger_level = int_verbosity_to_logger_level(verbosity)
-    log.setLevel(logger_level)
+        img_name = __sanitize_img_name(img_name)
 
-    # validate params and prepare a pipeline
-    assert len(radii_list) == len(npoints_list)
-    assert len(img_data.shape) in [2, 3]
-    assert img_data.dtype == np.uint8
-
-    if len(img_data.shape) == 2:
-        img_data = img_data[:, :, None]
-
-    if img_mask is not None:
-        assert img_mask.shape == img_data.shape[:2]
-        assert img_mask.dtype == np.uint8
-
-    t = time.perf_counter()
-
-    log.info("run_chunked_fastlbp: initial setup...")
-
-    img_name = __sanitize_img_name(img_name)
-    outdir, outfile_name = os.path.dirname(savefile), os.path.basename(savefile)
-
-    if outfile_name:
-        outfile_name = __sanitize_outfile_name(outfile_name)
-
-    # this way pipelines with different ncpus/radii/npoints can reuse tmp files if patchsize, img name and version are the same
-    pipeline_hash = __create_pipeline_hash(
-        "fastlbp-chunked",
-        [
-            str(img_data.shape),
-            patchsize,
-            chunksize,
-            "mask" if img_mask is not None else "no_mask",
-            mask_method if img_mask is not None else "",
-        ],
-    )
-
-    # pixel cache consists of LBP codes before they are grouped into histograms
-    # therefore it is invariant to the patch size parameter and
-    # requires a separate hash that does not depend on patch size
-
-    # UPDATE: the statement above is not correct for the chunked version
-    # the chunks consist of a whole number of patches
-    # meaning that changing the patch size will alter the splitting pattern
-    # and the shape of the cached results
-    # TODO: add separate pipeline hash for pixel cache in the regular function (not chunked)
-    pipeline_hash_lbp_codes = __create_pipeline_hash(
-        "fastlbp-chunked",
-        [
-            str(img_data.shape),
-            patchsize,
-            chunksize,
-            "mask" if img_mask is not None else "no_mask",
-            mask_method if img_mask is not None else "",
-        ],
-    )
-
-    pipeline_name = f"{img_name}-fastlbp-chunked-{pipeline_hash}"
-    pipeline_name_lbp_codes = f"{img_name}-fastlbp-chunked-{pipeline_hash_lbp_codes}"
-
-    __log_fastlbp_setup(
-        caller="run_chunked_fastlbp",
-        img_data_shape=img_data.shape,
-        radii_list=radii_list,
-        npoints_list=npoints_list,
-        patchsize=patchsize,
-        chunksize=chunksize,
-        ncpus=ncpus,
-        max_ram=max_ram,
-        img_name=img_name,
-        histograms_cache_dir=histograms_cache_dir,
-        lbp_codes_cache_dir=lbp_codes_cache_dir,
-        savefile=savefile,
-        pipeline_hash=pipeline_hash,
-        pipeline_hash_lbp_codes=pipeline_hash_lbp_codes,
-    )
-
-    ncpus = __get_optimal_ncpus(ncpus)
-    max_ram = __get_optimal_ram(max_ram)
-
-    if savefile:
-        calculated_lbp = __check_existing_result_on_disk(
-            outdir,
-            outfile_name,
-            caller="run_chunked_fastlbp",
-            pipeline_hash=pipeline_hash,
-            overwrite_output=overwrite_output,
+        mask_tag = "mask" if img_mask is not None else "no_mask"
+        mask_method_tag = mask_method if img_mask is not None else ""
+        # In the chunked version, chunks consist of a whole number of patches, so changing the patch size
+        # alters the splitting pattern and the shape of the cached lbp codes. Hence the same hash for both caches.
+        pipeline_hash = __create_pipeline_hash(
+            "fastlbp-chunked", [str(img_data.shape), patchsize, chunksize, mask_tag, mask_method_tag]
         )
-        if calculated_lbp is not None:
-            return calculated_lbp
+        pipeline_name = f"{img_name}-fastlbp-chunked-{pipeline_hash}"
+        caller = f"{caller}({pipeline_hash})"
 
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): initial setup took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): creating a list of jobs...")
+        __log_fastlbp_setup(
+            caller,
+            img_data_shape=img_data.shape,
+            radii_list=radii_list,
+            npoints_list=npoints_list,
+            patchsize=patchsize,
+            chunksize=chunksize,
+            ncpus=ncpus,
+            max_ram=max_ram,
+            img_name=img_name,
+            histograms_cache_dir=histograms_cache_dir,
+            lbp_codes_cache_dir=lbp_codes_cache_dir,
+            savefile=savefile,
+        )
 
-    t = time.perf_counter()
+        ncpus = __get_optimal_ncpus(ncpus)
+        __get_optimal_ram(max_ram)
 
-    # method-specific params
+        output_abspath = None
+        if savefile:
+            output_abspath, early = __check_output_destination(savefile, caller, pipeline_hash, overwrite_output)
+            if early is not None:
+                return early
 
-    h, w, nchannels = img_data.shape
-    nprows, npcols = h // patchsize, w // patchsize
-    nfeatures_cumsum = np.cumsum(np.array(npoints_list) + 2)
-    nfeatures_per_channel = nfeatures_cumsum[-1]
-    channel_list = range(nchannels)
+        log.info(f"{caller}: initial setup took {time.perf_counter()-t:.5g}s. Creating a list of jobs...")
+        t = time.perf_counter()
 
-    # get chunk origins and shapes
+        h, w, nchannels = img_data.shape
+        nprows, npcols = h // patchsize, w // patchsize
+        nfeatures_per_channel = int(np.sum(np.asarray(npoints_list) + 2))
+        total_nfeatures = nfeatures_per_channel * nchannels
 
-    row_chunk_indices, col_chunk_indices, row_chunk_dims, col_chunk_dims = __get_chunk_origins_and_shapes(
-        nprows, npcols, patchsize, chunksize
-    )
+        row_idx, col_idx, row_dims, col_dims, chunksize = __chunk_grid(h, w, nprows, npcols, patchsize, chunksize)
 
-    assert len(row_chunk_indices) == len(row_chunk_dims)
-    assert len(col_chunk_indices) == len(col_chunk_dims)
+        jobs = __jobs_from_product(
+            {
+                "channel": range(nchannels),
+                "radius": list(radii_list),
+                "chunk_origin_0": row_idx,
+                "chunk_origin_1": col_idx,
+            },
+            radii_list,
+            npoints_list,
+            nfeatures_per_channel,
+        )
+        __fill_in_chunk_columns(jobs, row_idx, col_idx, row_dims, col_dims)
+        jobs["img_name"] = img_name
+        jobs["label"] = jobs.apply(lambda row: __chunk_label(img_name, row), axis="columns")
+        jobs["pixel_cache_label"] = jobs.apply(lambda row: __chunk_label(img_name + "_lbp_codes", row), axis="columns")
+        jobs["patchsize"] = patchsize
+        jobs["chunksize"] = chunksize
+        jobs["total_nfeatures"] = total_nfeatures
+        __fill_in_cache_paths(jobs, "tmp_fpath", "label", pipeline_name, histograms_cache_dir)
+        __fill_in_cache_paths(jobs, "tmp_fpath_pixel", "pixel_cache_label", pipeline_name, lbp_codes_cache_dir)
 
-    # create a list of jobs
+        patch_mask = __patch_mask_from_inputs(nprows, npcols, patchsize, mask_method, img_mask, img_patch_mask)
 
-    jobs = __generate_jobs_dataframe(
-        index_params=[channel_list, radii_list, row_chunk_indices, col_chunk_indices],
-        index_names=["channel", "radius", "chunk_origin_0", "chunk_origin_1"],
-    )
+        with __SharedArrays() as shm:
+            input_img_shm, input_img_np = shm.create((nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0))
+            patch_mask_shm = None
+            if patch_mask is not None:
+                patch_mask_shm, _ = shm.create(patch_mask.shape, np.uint8, copy_from=patch_mask)
+            features_shm, features = shm.create((nprows, npcols, total_nfeatures), _features_dtype)
 
-    # jobs_index = pd.MultiIndex.from_product(
-    #         [channel_list, radii_list, row_chunk_indices, col_chunk_indices],
-    #         names=['channel', 'radius', 'chunk_origin_0', 'chunk_origin_1']
-    # )
-    # jobs = DataFrame(
-    #     index=jobs_index,
-    #     columns=['channel', 'radius', 'chunk_origin_0', 'chunk_origin_1', 'chunk_dim_0', 'chunk_dim_1',
-    #              'img_name', 'label', 'npoints', 'patchsize', 'chunksize', 'img_shm_name',
-    #              'img_pixel_dtype', 'img_shape_0', 'img_shape_1', 'img_shape_2',
-    #              'output_shm_name', 'output_offset', 'tmp_fpath',
-    #              'patch_mask_shm_name', 'tmp_fpath_pixel']
-    # )
+            __fill_in_image_shm(jobs, input_img_shm, input_img_np)
+            jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
+            jobs["output_shm_name"] = features_shm.name
+            jobs = __finalize_jobs(jobs, jobs_csv_savefile, caller, t)
 
-    jobs_idx = pd.IndexSlice
+            log.info(f"{caller}: start computation")
+            t0 = time.perf_counter()
+            __run_jobs(__chunked_worker_fastlbp, jobs, ncpus)
+            log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s. Start saving")
 
-    jobs["img_name"] = img_name
+            if savefile:
+                np.save(output_abspath, features)
+                result = FastlbpResult(output_abspath, patch_mask)
+            else:
+                result = features.copy()
+            del features, input_img_np
 
-    channel_output_offset = 0
-    for c in channel_list:
-        jobs.loc[jobs_idx[c, :, :, :], "channel"] = c
-
-        for chunk_i in row_chunk_indices:
-            for chunk_j in col_chunk_indices:
-                jobs.loc[jobs_idx[c, :, chunk_i, chunk_j], "output_offset"] = channel_output_offset + np.hstack(
-                    [[0], nfeatures_cumsum[:-1]]
-                )
-        channel_output_offset += nfeatures_per_channel
-
-    for idx_rr, rr in enumerate(radii_list):
-        jobs.loc[jobs_idx[:, rr, :, :], "radius"] = rr
-        jobs.loc[jobs_idx[:, rr, :, :], "npoints"] = npoints_list[idx_rr]
-
-    for row_chunk_idx in row_chunk_indices:
-        jobs.loc[jobs_idx[:, :, row_chunk_idx, :], "chunk_origin_0"] = row_chunk_idx
-    jobs["chunk_origin_0"] = jobs["chunk_origin_0"].astype("uint32")  # TODO: DEBUG: idk why this became necessary
-    for col_chunk_idx in col_chunk_indices:
-        jobs.loc[jobs_idx[:, :, :, col_chunk_idx], "chunk_origin_1"] = col_chunk_idx
-    jobs["chunk_origin_1"] = jobs["chunk_origin_1"].astype("uint32")
-
-    # fill chunk dimensions column
-    for idx_i, chunk_i in enumerate(row_chunk_indices):
-        jobs.loc[jobs_idx[:, :, chunk_i, :], "chunk_dim_0"] = row_chunk_dims[idx_i]
-    jobs["chunk_dim_0"] = jobs["chunk_dim_0"].astype("uint32")
-
-    for idx_j, chunk_j in enumerate(col_chunk_indices):
-        jobs.loc[jobs_idx[:, :, :, chunk_j], "chunk_dim_1"] = col_chunk_dims[idx_j]
-    jobs["chunk_dim_1"] = jobs["chunk_dim_1"].astype("uint32")
-
-    jobs["label"] = jobs.apply(
-        lambda row: f"{img_name}_chunk_origin{row['chunk_origin_0']}-{row['chunk_origin_1']}_chunk_dim{row['chunk_dim_0']}-{row['chunk_dim_1']}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}",
-        axis="columns",
-    )
-
-    img_name_pixel_cache = img_name + "_lbp_codes"
-    jobs["pixel_cache_label"] = jobs.apply(
-        lambda row: f"{img_name_pixel_cache}_chunk_origin{row['chunk_origin_0']}-{row['chunk_origin_1']}_chunk_dim{row['chunk_dim_0']}-{row['chunk_dim_1']}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}",
-        axis="columns",
-    )
-
-    jobs["patchsize"] = patchsize
-    jobs["chunksize"] = chunksize
-
-    __fill_in_cache_dirs_in_jobs_df(
-        jobs,
-        pipeline_name,
-        [histograms_cache_dir, lbp_codes_cache_dir],
-        ["label", "pixel_cache_label"],
-        ["tmp_fpath", "tmp_fpath_pixel"],
-    )
-
-    total_nfeatures = nfeatures_per_channel * len(channel_list)
-    patch_features_shape = (nprows, npcols, total_nfeatures)
-    jobs["total_nfeatures"] = total_nfeatures
-
-    # Prepare contiguous array.
-    # Channels will go first. Then h and w.
-    img_data = np.ascontiguousarray(np.moveaxis(img_data, (0, 1, 2), (1, 2, 0)))
-
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): creating shared memory")
-    # create shared memory for input image
-    input_img_shm = shared_memory.SharedMemory(create=True, size=img_data.nbytes)
-
-    shm_segments_to_cleanup = [input_img_shm]
-
-    # copy image to shared memory
-    input_img_np = np.ndarray(img_data.shape, img_data.dtype, input_img_shm.buf)
-    np.copyto(input_img_np, img_data, casting="no")
-
-    # copy mask to shared memory if provided.
-
-    patch_mask_shm_result = __create_patch_mask_shm(
-        nprows, npcols, patchsize, mask_method, pipeline_hash, img_mask, img_patch_mask, caller="run_chunked_fastlbp"
-    )
-
-    patch_mask = None
-    patch_mask_shm = None
-
-    if patch_mask_shm_result is not None:
-        patch_mask, patch_mask_shm = patch_mask_shm_result
-        shm_segments_to_cleanup.append(patch_mask_shm)
-
-    # create and initialize shared memory for output
-    patch_features_shm = shared_memory.SharedMemory(
-        create=True, size=(int(np.prod(patch_features_shape)) * np.dtype(_features_dtype).itemsize)
-    )
-
-    shm_segments_to_cleanup.append(patch_features_shm)
-
-    __register_cleanup(log, shm_segments_to_cleanup)
-
-    patch_features = np.ndarray(patch_features_shape, _features_dtype, buffer=patch_features_shm.buf)
-    patch_features.fill(0)
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): shared memory created")
-
-    jobs["img_shm_name"] = input_img_shm.name
-    # jobs['img_mask_shm_name'] = img_mask_shm.name if img_mask_shm is not None else ""
-    jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
-    jobs["img_pixel_dtype"] = input_img_np.dtype  # note: always uint8
-    jobs["img_shape_0"] = input_img_np.shape[0]  # nchannels
-    jobs["img_shape_1"] = input_img_np.shape[1]  # h
-    jobs["img_shape_2"] = input_img_np.shape[2]  # w
-    jobs["output_shm_name"] = patch_features_shm.name
-
-    # Sort jobs starting from the longest ones, i.e. from larger radii to smaller ones.
-    # `level=1` values are radii
-    jobs.sort_index(level=1, ascending=False, inplace=True)
-
-    if jobs_csv_savefile is not None:
-        __dump_jobs_df_to_csv(jobs, jobs_csv_savefile)
-
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): creating a list of jobs took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): jobs:")
-    log.info(jobs.head())
-    log.info(f"Jobs DataFrame shape: {jobs.shape}")
-
-    assert jobs.isna().sum().sum() == 0
-
-    # compute
-
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): start computation")
-    t0 = time.perf_counter()
-
-    # TODO: https://stackoverflow.com/questions/62748654/python-3-8-shared-memory-resource-tracker-producing-unexpected-warnings-at-appli
-    # fix leaked shared memory warnings
-
-    with Pool(ncpus) as pool:
-        jobs_results = pool.map(func=__chunked_worker_fastlbp, iterable=jobs.iterrows())
-    t_elapsed = time.perf_counter() - t0
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): computation finished in {t_elapsed:.5g}s. Start saving")
-
-    # save results
-    lbp_result = None
-    output_fpath = os.path.join(outdir, outfile_name)
-    output_abspath = os.path.abspath(output_fpath)
-
-    if savefile:
-        np.save(output_fpath, patch_features)
-    else:
-        lbp_result = patch_features.copy()
-
-    __unlink_and_close_shms(input_img_shm, patch_features_shm, patch_mask_shm)
-
-    log.info(f"run_chunked_fastlbp({pipeline_hash}): shared memory unlinked. Goodbye")
-
-    # reset logger to its original level
-    log.setLevel(DEFAULT_LEVEL)
-
-    if savefile:
-        return FastlbpResult(output_abspath, patch_mask)
-    else:
-        return lbp_result
+        log.info(f"{caller}: shared memory unlinked. Goodbye")
+        return result
 
 
 def run_patch_fastlbp(
@@ -1017,179 +726,67 @@ def run_patch_fastlbp(
     jobs_csv_savefile: str | None = None,
     return_raw_features: bool = False,
     verbosity: int = 1,
-) -> np.ndarray:
+):
+    """
+    Compute multiradii LBP features for individual patches given by their center coordinates.
 
-    logger_level = int_verbosity_to_logger_level(verbosity)
-    log.setLevel(logger_level)
+    A patch centered at (r, c) spans rows `r - (patchsize-1)//2 ... r + patchsize//2` (same for columns),
+    so the patch with top-left corner (r0, c0) has the center `(r0 + (patchsize-1)//2, c0 + (patchsize-1)//2)`.
 
-    # validate params and prepare a pipeline
-    assert len(radii_list) == len(npoints_list)
-    assert len(img_data.shape) in [2, 3]
-    assert img_data.dtype == np.uint8
+    ## Returns
+    `(features, raw_lbp_codes)` where `features` is a list of 1d arrays (one per patch, in input order)
+    and `raw_lbp_codes` is None, or a list with the per-job LBP codes if `return_raw_features` is True.
+    """
+    caller = "run_patch_fastlbp"
+    with __verbosity(verbosity):
+        img_data = __validate_inputs(img_data, radii_list, npoints_list, patchsize)
+        patch_coordinates_list = [(int(a), int(b)) for a, b in patch_coordinates_list]
+        t = time.perf_counter()
+        ncpus = __get_optimal_ncpus(ncpus)
+        log.info(f"{caller}: creating a list of jobs...")
 
-    if len(img_data.shape) == 2:
-        img_data = img_data[:, :, None]
+        h, w, nchannels = img_data.shape
+        nfeatures_per_channel = int(np.sum(np.asarray(npoints_list) + 2))
+        total_nfeatures = nfeatures_per_channel * nchannels
 
-    t = time.perf_counter()
-
-    log.info("run_patched_fastlbp: initial setup...")
-
-    ncpus = __get_optimal_ncpus(ncpus)
-
-    log.info(f"run_fastlbp: initial setup took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_fastlbp: creating a list of jobs...")
-
-    t = time.perf_counter()
-
-    h, w, nchannels = img_data.shape
-    nfeatures_cumsum = np.cumsum(np.array(npoints_list) + 2)
-    nfeatures_per_channel = nfeatures_cumsum[-1]
-    channel_list = range(nchannels)
-
-    patch_features_result = []  # patch feature vectors in the same order as they passed as inputs
-
-    # create a list of jobs
-    jobs = __generate_jobs_dataframe(
-        index_params=[channel_list, radii_list, patch_coordinates_list],
-        index_names=["channel", "radius", "patch_center_coords"],
-    )
-
-    # # create a list of jobs
-    # jobs_index = pd.MultiIndex.from_product(
-    #         [channel_list, radii_list, patch_coordinates_list],
-    #         names=['channel', 'radius', 'patch_center_coords']
-    # )
-    # jobs = pd.DataFrame(
-    #     index=jobs_index,
-    #     columns=['channel', 'radius', 'patch_center_coords',
-    #              'img_name', 'label', 'npoints', 'patchsize', 'img_shm_name',
-    #              'img_pixel_dtype', 'img_shape_0', 'img_shape_1', 'img_shape_2',
-    #              'output_shm_name', 'output_offset']
-    # )
-
-    jobs_idx = pd.IndexSlice
-
-    # TODO: use a separate DataFrame for static parameters shared by all jobs
-    jobs["img_name"] = img_name
-    jobs["return_raw_features"] = return_raw_features
-
-    channel_output_offset = 0
-    for c in channel_list:
-        jobs.loc[jobs_idx[c, :, :, :], "channel"] = c
-
-        for patch_center_coord_0, patch_center_coord_1 in patch_coordinates_list:
-            jobs.loc[jobs_idx[c, :, [(patch_center_coord_0, patch_center_coord_1)]], "output_offset"] = (
-                channel_output_offset + np.hstack([[0], nfeatures_cumsum[:-1]])
-            )
-
-        channel_output_offset += nfeatures_per_channel
-
-    for idx_rr, rr in enumerate(radii_list):
-        jobs.loc[jobs_idx[:, rr, :, :], "radius"] = rr
-        jobs.loc[jobs_idx[:, rr, :, :], "npoints"] = npoints_list[idx_rr]
-
-    for patch_center_coord_0, patch_center_coord_1 in patch_coordinates_list:
-        jobs.loc[jobs_idx[:, :, [(patch_center_coord_0, patch_center_coord_1)]], "patch_center_coords"] = (
-            f"{patch_center_coord_0} {patch_center_coord_1}"
+        jobs = __jobs_from_product(
+            {"channel": range(nchannels), "radius": list(radii_list), "patch_center_coords": patch_coordinates_list},
+            radii_list,
+            npoints_list,
+            nfeatures_per_channel,
         )
+        centers = jobs.index.get_level_values("patch_center_coords")
+        jobs["patch_center_coords"] = list(centers)
+        jobs["img_name"] = img_name
+        jobs["return_raw_features"] = return_raw_features
+        jobs["label"] = [
+            f"{img_name}_patch_center_coords{cc[0]}_{cc[1]}_c{c}_r{r}_p{p}"
+            for (c, r, cc), p in zip(jobs.index, jobs["npoints"])
+        ]
+        jobs["patchsize"] = patchsize
+        jobs["total_nfeatures"] = total_nfeatures
 
-        str_coords_to_tuples = jobs.loc[
-            jobs_idx[:, :, [(patch_center_coord_0, patch_center_coord_1)]], "patch_center_coords"
-        ].apply(lambda x: tuple(map(int, x.split(" "))))
+        with __SharedArrays() as shm:
+            input_img_shm, input_img_np = shm.create((nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0))
+            __fill_in_image_shm(jobs, input_img_shm, input_img_np)
 
-        jobs.loc[jobs_idx[:, :, [(patch_center_coord_0, patch_center_coord_1)]], "patch_center_coords"] = (
-            str_coords_to_tuples
-        )
+            per_patch = {}
+            for coords in dict.fromkeys(patch_coordinates_list):
+                per_patch[coords] = shm.create((total_nfeatures,), _features_dtype)
+            jobs["output_shm_name"] = [per_patch[cc][0].name for cc in centers]
 
-    jobs["label"] = jobs.apply(
-        lambda row: f"{img_name}_patch_center_coords{'_'.join(list(map(str, row['patch_center_coords'])))}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}",
-        axis="columns",
-    )
+            jobs = __finalize_jobs(jobs, jobs_csv_savefile, caller, t)
 
-    jobs["patchsize"] = patchsize
+            log.info(f"{caller}: start computation")
+            t0 = time.perf_counter()
+            raw_lbp_codes = __run_jobs(__single_patch_fastlbp_worker, jobs, ncpus)
+            log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s.")
 
-    total_nfeatures = nfeatures_per_channel * len(channel_list)
-    jobs["total_nfeatures"] = total_nfeatures
+            result = [per_patch[cc][1].copy() for cc in patch_coordinates_list]
+            per_patch.clear()
+            del input_img_np
 
-    # Prepare contiguous array.
-    # Channels will go first. Then h and w.
-    img_data = np.ascontiguousarray(np.moveaxis(img_data, (0, 1, 2), (1, 2, 0)))
-
-    log.info(f"run_chunked_fastlbp: creating shared memory")
-    # create shared memory for input image
-    input_img_shm = shared_memory.SharedMemory(create=True, size=img_data.nbytes)
-
-    # copy image to shared memory
-    input_img_np = np.ndarray(img_data.shape, img_data.dtype, input_img_shm.buf)
-    np.copyto(input_img_np, img_data, casting="no")
-
-    # create and initialize shared memory for output
-
-    patch_result_shared_memory_list = []
-
-    for patch_center_coord_0, patch_center_coord_1 in patch_coordinates_list:
-        patch_features_shm = shared_memory.SharedMemory(
-            create=True, size=(int(total_nfeatures) * np.dtype(_features_dtype).itemsize)
-        )
-
-        patch_features = np.ndarray((int(total_nfeatures),), _features_dtype, buffer=patch_features_shm.buf)
-        patch_features.fill(0)
-
-        jobs.loc[jobs_idx[:, :, [(patch_center_coord_0, patch_center_coord_1)]], "output_shm_name"] = (
-            patch_features_shm.name
-        )
-
-        patch_result_shared_memory_list.append(patch_features_shm)
-        patch_features_result.append(patch_features)
-
-        log.info(f"run_single_patch_fastlbp: shared memory created")
-
-    jobs["img_shm_name"] = input_img_shm.name
-    jobs["img_pixel_dtype"] = input_img_np.dtype  # note: always uint8
-    jobs["img_shape_0"] = input_img_np.shape[0]  # nchannels
-    jobs["img_shape_1"] = input_img_np.shape[1]  # h
-    jobs["img_shape_2"] = input_img_np.shape[2]  # w
-
-    # Sort jobs starting from the longest ones, i.e. from larger radii to smaller ones.
-    # `level=1` values are radii
-    jobs.sort_index(level=1, ascending=False, inplace=True)
-
-    if jobs_csv_savefile is not None:
-        __dump_jobs_df_to_csv(jobs, jobs_csv_savefile)
-
-    log.info(f"run_patch_fastlbp: creating a list of jobs took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_patch_fastlbp: jobs:")
-    log.info(jobs.head())
-    log.info(f"Jobs DataFrame shape: {jobs.shape}")
-
-    assert jobs.isna().sum().sum() == 0
-
-    # compute
-
-    log.info(f"run_patch_fastlbp: start computation")
-    t0 = time.perf_counter()
-    with Pool(ncpus) as pool:
-        raw_lbp_codes = pool.map(func=__single_patch_fastlbp_worker, iterable=jobs.iterrows())
-    t_elapsed = time.perf_counter() - t0
-    log.info(f"run_patch_fastlbp(): computation finished in {t_elapsed:.5g}s. Start saving")
-
-    # save results
-
-    result = []
-    for patch_feat_res in patch_features_result:
-        result.append(patch_feat_res.copy())
-
-    __unlink_and_close_shms(input_img_shm, *patch_result_shared_memory_list)
-
-    log.info(f"run_patch_fastlbp: shared memory unlinked. Goodbye")
-
-    # reset logger to its original level
-    log.setLevel(DEFAULT_LEVEL)
-
-    if not return_raw_features:
-        return result, None
-
-    return result, raw_lbp_codes
+        return result, (raw_lbp_codes if return_raw_features else None)
 
 
 def run_cuda_fastlbp(
@@ -1210,413 +807,131 @@ def run_cuda_fastlbp(
     lbp_codes_cache_dir: str | None = None,
     return_raw_features: bool = False,
     verbosity: int = 1,
-) -> Union[FastlbpResult, np.array]:
+):
+    """
+    GPU (CUDA) version of `run_chunked_fastlbp`. Jobs are executed sequentially on the GPU.
 
-    import time
-    from multiprocessing import Pool, shared_memory
+    Requires fastlbp to be built with CUDA support; see `fastlbp.is_cuda_available()`.
 
-    import pandas as pd
-    from pandas import DataFrame
+    `chunksize`: default None, i.e. the whole image is a single chunk. Use it to limit GPU memory usage.
 
-    from .common import _features_dtype, _raw_features_dtype
-    from .utils import int_verbosity_to_logger_level, patchify_image_mask
-    from .workers import __cuda_worker_fastlbp
+    `return_raw_features`: if True, also return per-pixel LBP codes of shape (h, w, nchannels*len(radii_list)).
 
-    logger_level = int_verbosity_to_logger_level(verbosity)
-    log.setLevel(logger_level)
-
-    # validate params and prepare a pipeline
-    assert len(radii_list) == len(npoints_list)
-    assert len(img_data.shape) in [2, 3]
-    assert img_data.dtype == np.uint8
-
-    if len(img_data.shape) == 2:
-        img_data = img_data[:, :, None]
-
-    if img_mask is not None:
-        assert img_mask.shape == img_data.shape[:2]
-        assert img_mask.dtype == np.uint8
-
-    t = time.perf_counter()
-
-    log.info("run_cuda_fastlbp: initial setup...")
-
-    img_name = __sanitize_img_name(img_name)
-    outdir, outfile_name = os.path.dirname(savefile), os.path.basename(savefile)
-
-    if outfile_name:
-        outfile_name = __sanitize_outfile_name(outfile_name)
-
-    # this way pipelines with different ncpus/radii/npoints can reuse tmp files if patchsize, img name and version are the same
-    pipeline_hash = __create_pipeline_hash(
-        "fastlbp-cuda",
-        [
-            str(img_data.shape),
-            patchsize,
-            chunksize,
-            "mask" if img_mask is not None else "no_mask",
-            mask_method if img_mask is not None else "",
-        ],
-    )
-
-    # pixel cache consists of LBP codes before they are grouped into histograms
-    # therefore it is invariant to the patch size parameter and
-    # requires a separate hash that does not depend on patch size
-
-    # UPDATE: the statement above is not correct for the chunked version
-    # the chunks consist of a whole number of patches
-    # meaning that changing the patch size will alter the splitting pattern
-    # and the shape of the cached results
-    # TODO: add separate pipeline hash for pixel cache in the regular function (not chunked)
-    pipeline_hash_lbp_codes = __create_pipeline_hash(
-        "fastlbp-cuda",
-        [
-            str(img_data.shape),
-            chunksize,
-            "mask" if img_mask is not None else "no_mask",
-            mask_method if img_mask is not None else "",
-        ],
-    )
-
-    pipeline_name = f"{img_name}-fastlbp-cuda-{pipeline_hash}"
-    pipeline_name_lbp_codes = f"{img_name}-fastlbp-cuda-{pipeline_hash_lbp_codes}"
-
-    log.info("run_cuda_fastlbp: params:")
-    log.info("img_shape, radii_list, npoints_list, patchsize, max_ram, img_name")
-    log.info(f"{img_data.shape}, {radii_list}, {npoints_list}, {patchsize}, {chunksize}, {max_ram}, {img_name}")
-    log.info(f"{histograms_cache_dir=}, {lbp_codes_cache_dir=}")
-    if savefile:
-        log.info(f"LBP is saved on disk in {savefile = }")
-    log.info(f"pipeline hash is {pipeline_hash}")
-    log.info(f"pipeline LBP codes hash is {pipeline_hash_lbp_codes}")
-
-    if max_ram is not None:
-        log.warning("max_ram parameter is currently ignored!")
-
-    if savefile:
-        res_outdir = outdir if outdir else os.getcwd()
-        output_fpath = os.path.join(res_outdir, outfile_name)
-        output_abspath = os.path.abspath(output_fpath)
-        try:
-            if os.path.exists(output_fpath) and not overwrite_output:
-                log.error(
-                    f"run_cuda_fastlbp({pipeline_hash}): overwrite_output is False and output file {output_abspath} already exists. Aborting."
-                )
-                return FastlbpResult(output_abspath, None)
-
-            os.makedirs(res_outdir, exist_ok=True)
-            if not os.access(res_outdir, os.W_OK):
-                log.error(
-                    f"run_cuda_fastlbp({pipeline_hash}): output dir {os.path.dirname(output_abspath)} is not writable. Aborting."
-                )
-                return FastlbpResult(output_abspath, None)
-        except:
-            log.error(
-                f"run_cuda_fastlbp({pipeline_hash}): error accessing output dir {os.path.dirname(output_abspath)}. Aborting."
-            )
-            return FastlbpResult(output_abspath, None)
-
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): initial setup took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): creating a list of jobs...")
-
-    t = time.perf_counter()
-
-    # method-specific params
-    h, w, nchannels = img_data.shape
-    nprows, npcols = h // patchsize, w // patchsize
-    nfeatures_cumsum = np.cumsum(np.array(npoints_list) + 2)
-    nfeatures_per_channel = nfeatures_cumsum[-1]
-    channel_list = range(nchannels)
-
-    # TODO: make more flexible
-    nraw_features_cumsum = np.arange(len(npoints_list))  # used only if return_raw_features == True
-    nraw_features_per_channel = len(npoints_list)  # used only if return_raw_features == True
-
-    if chunksize is None:
-        chunksize = max(nprows, npcols)
-        n_chunk_rows, n_chunk_cols = 1, 1
-        row_chunk_indices, col_chunk_indices = [0], [0]
-        row_chunk_dims, col_chunk_dims = [h], [w]
-
-    else:
-        # get chunk origins and shapes
-        n_chunk_rows = nprows // chunksize
-        n_chunk_cols = npcols // chunksize
-        row_chunk_indices, col_chunk_indices = np.arange(n_chunk_rows), np.arange(n_chunk_cols)
-
-        row_chunk_dims = np.full(n_chunk_rows, patchsize * chunksize)
-        col_chunk_dims = np.full(n_chunk_cols, patchsize * chunksize)
-
-        remaining_pixels_rows = (nprows % chunksize) * patchsize
-        if remaining_pixels_rows > 0:
-            row_chunk_indices = np.append(row_chunk_indices, [n_chunk_rows])
-            row_chunk_dims = np.append(row_chunk_dims, [remaining_pixels_rows])
-
-        remaining_pixels_cols = (npcols % chunksize) * patchsize
-        if remaining_pixels_cols > 0:
-            col_chunk_indices = np.append(col_chunk_indices, [n_chunk_cols])
-            col_chunk_dims = np.append(col_chunk_dims, [remaining_pixels_cols])
-
-    assert len(row_chunk_indices) == len(row_chunk_dims)
-    assert len(col_chunk_indices) == len(col_chunk_dims)
-
-    # create a list of jobs
-    jobs_index = pd.MultiIndex.from_product(
-        [channel_list, radii_list, row_chunk_indices, col_chunk_indices],
-        names=["channel", "radius", "chunk_origin_0", "chunk_origin_1"],
-    )
-    jobs = DataFrame(
-        index=jobs_index,
-        columns=[
-            "channel",
-            "radius",
-            "chunk_origin_0",
-            "chunk_origin_1",
-            "chunk_dim_0",
-            "chunk_dim_1",
-            "img_name",
-            "label",
-            "npoints",
-            "patchsize",
-            "chunksize",
-            "img_shm_name",
-            "img_pixel_dtype",
-            "img_shape_0",
-            "img_shape_1",
-            "img_shape_2",
-            "output_shm_name",
-            "raw_output_shm_name",
-            "output_offset",
-            "raw_output_dimension",
-            "tmp_fpath",
-            "patch_mask_shm_name",
-            "tmp_fpath_pixel",
-        ],
-    )
-
-    jobs_idx = pd.IndexSlice
-
-    jobs["img_name"] = img_name
-
-    channel_output_offset = 0
-    raw_features_channel_output_offset = 0
-    # print(f'{jobs = } {channel_output_offset = } {nfeatures_per_channel = } DEBUG \n {107 + np.hstack([[0],nfeatures_cumsum[:-1]]) = }')
-    # print(f'{row_chunk_indices = } {col_chunk_indices = } DBEUG')
-    for c in channel_list:
-        jobs.loc[jobs_idx[c, :, :, :], "channel"] = c
-
-        for chunk_i in row_chunk_indices:
-            for chunk_j in col_chunk_indices:
-                jobs.loc[jobs_idx[c, :, chunk_i, chunk_j], "output_offset"] = channel_output_offset + np.hstack(
-                    [[0], nfeatures_cumsum[:-1]]
-                )
-                jobs.loc[jobs_idx[c, :, chunk_i, chunk_j], "raw_output_dimension"] = (
-                    raw_features_channel_output_offset + nraw_features_cumsum
-                )
-        channel_output_offset += nfeatures_per_channel
-        raw_features_channel_output_offset += nraw_features_per_channel  # 1 layer per each channel
-
-    for idx_rr, rr in enumerate(radii_list):
-        jobs.loc[jobs_idx[:, rr, :, :], "radius"] = rr
-        jobs.loc[jobs_idx[:, rr, :, :], "npoints"] = npoints_list[idx_rr]
-
-    for row_chunk_idx in row_chunk_indices:
-        jobs.loc[jobs_idx[:, :, row_chunk_idx, :], "chunk_origin_0"] = row_chunk_idx
-    for col_chunk_idx in col_chunk_indices:
-        jobs.loc[jobs_idx[:, :, :, col_chunk_idx], "chunk_origin_1"] = col_chunk_idx
-
-    # fill chunk dimensions column
-    for idx_i, chunk_i in enumerate(row_chunk_indices):
-        jobs.loc[jobs_idx[:, :, chunk_i, :], "chunk_dim_0"] = row_chunk_dims[idx_i]
-
-    for idx_j, chunk_j in enumerate(col_chunk_indices):
-        jobs.loc[jobs_idx[:, :, :, chunk_j], "chunk_dim_1"] = col_chunk_dims[idx_j]
-
-    jobs["label"] = jobs.apply(
-        lambda row: f"{img_name}_chunk_origin{row['chunk_origin_0']}-{row['chunk_origin_1']}_chunk_dim{row['chunk_dim_0']}-{row['chunk_dim_1']}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}",
-        axis="columns",
-    )
-
-    img_name_pixel_cache = img_name + "_lbp_codes"
-    jobs["pixel_cache_label"] = jobs.apply(
-        lambda row: f"{img_name_pixel_cache}_chunk_origin{row['chunk_origin_0']}-{row['chunk_origin_1']}_chunk_dim{row['chunk_dim_0']}-{row['chunk_dim_1']}_c{row.name[0]}_r{row.name[1]}_p{row['npoints']}",
-        axis="columns",
-    )
-
-    jobs["patchsize"] = patchsize
-    jobs["chunksize"] = chunksize
-
-    # get the tmp path to read cached results from (if None then default is 'data/tmp')
-    # the cache will be saved/ovewritten only if the corresponding flags are set to True
-    # `save_results_cache`, `save_lbp_codes_cache`,
-
-    # if histograms_cache_dir is set, save cached lbp results
-    if histograms_cache_dir is not None:
-        base_tmp_path = __get_tmp_dir_explicit(pipeline_name, histograms_cache_dir)
-        jobs["tmp_fpath"] = jobs.apply(lambda row: os.path.join(base_tmp_path, row["label"]) + ".npy", axis="columns")
-    else:
-        jobs["tmp_fpath"] = ""
-
-    # if lbp codes cache dir is set save raw LBP results
-    if lbp_codes_cache_dir is not None:
-        base_tmp_path_lbp_codes = __get_tmp_dir_explicit(pipeline_name_lbp_codes, lbp_codes_cache_dir)
-        jobs["tmp_fpath_pixel"] = jobs.apply(
-            lambda row: os.path.join(base_tmp_path_lbp_codes, row["pixel_cache_label"]) + ".npy", axis="columns"
+    ## Returns
+    `(features_or_FastlbpResult, raw_lbp_codes_or_None)`. See `run_fastlbp` for details.
+    """
+    if not cuda_build_available():
+        raise ImportError(
+            "fastlbp was built without CUDA support. Reinstall it with a CUDA toolkit available, e.g. "
+            "`FASTLBP_CUDA=1 CUDA_HOME=/usr/local/cuda pip install --no-binary fastlbp --force-reinstall fastlbp`."
         )
-    else:
-        jobs["tmp_fpath_pixel"] = ""
 
-    total_nfeatures = nfeatures_per_channel * len(channel_list)
-    total_raw_nfeatures = len(npoints_list) * len(channel_list)
-    chunk_features_shape = (n_chunk_rows, n_chunk_rows, total_nfeatures)
-    patch_features_shape = (nprows, npcols, total_nfeatures)
-    raw_features_shape = (h, w, total_raw_nfeatures)
-    jobs["total_nfeatures"] = total_nfeatures
-    jobs["total_raw_nfeatures"] = total_raw_nfeatures
+    caller = "run_cuda_fastlbp"
+    with __verbosity(verbosity):
+        img_data = __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask, img_patch_mask)
+        t = time.perf_counter()
+        log.info(f"{caller}: initial setup...")
 
-    # Prepare contiguous array.
-    # Channels will go first. Then h and w.
-    img_data = np.ascontiguousarray(np.moveaxis(img_data, (0, 1, 2), (1, 2, 0)))
+        img_name = __sanitize_img_name(img_name)
 
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): creating shared memory")
-    # create shared memory for input image
-    input_img_shm = shared_memory.SharedMemory(create=True, size=img_data.nbytes)
-
-    shm_segments_to_cleanup = [input_img_shm]
-
-    # copy image to shared memory
-    input_img_np = np.ndarray(img_data.shape, img_data.dtype, input_img_shm.buf)
-    np.copyto(input_img_np, img_data, casting="no")
-
-    # copy mask to shared memory if provided.
-
-    patch_mask_shm = None  # per patch mask
-
-    patch_mask_shape = (nprows, npcols)
-    patch_mask = None
-
-    if img_mask is not None:
-        log.info(f"run_cuda_fastlbp({pipeline_hash}): using image mask.")
-        patch_mask = patchify_image_mask(img_mask, patchsize, edit_img_mask=False, method=mask_method)
-        assert patch_mask.shape == patch_mask_shape
-
-        patch_mask_shm = shared_memory.SharedMemory(create=True, size=patch_mask.nbytes)
-        patch_mask_np = np.ndarray(patch_mask_shape, dtype=np.uint8, buffer=patch_mask_shm.buf)
-        np.copyto(patch_mask_np, patch_mask, casting="no")
-
-        log.info(
-            f"run_cuda_fastlbp({pipeline_hash}): pixel mask converted to patch mask. Created shared memory for patch mask."
+        mask_tag = "mask" if img_mask is not None else "no_mask"
+        mask_method_tag = mask_method if img_mask is not None else ""
+        pipeline_hash = __create_pipeline_hash(
+            "fastlbp-cuda", [str(img_data.shape), patchsize, chunksize, mask_tag, mask_method_tag]
         )
-    elif img_patch_mask is not None:
-        log.info(f"run_cuda_fastlbp({pipeline_hash}): using patch mask.")
-        patch_mask = img_patch_mask
-
-        assert patch_mask.shape == patch_mask_shape
-
-        patch_mask_shm = shared_memory.SharedMemory(create=True, size=patch_mask.nbytes)
-        patch_mask_np = np.ndarray(patch_mask_shape, dtype=np.uint8, buffer=patch_mask_shm.buf)
-        np.copyto(patch_mask_np, patch_mask, casting="no")
-
-        log.info(f"run_cuda_fastlbp({pipeline_hash}): created shared memory for patch mask.")
-
-    if patch_mask_shm:
-        shm_segments_to_cleanup.append(patch_mask_shm)
-
-    # create and initialize shared memory for output
-    patch_features_shm = shared_memory.SharedMemory(
-        create=True, size=(int(np.prod(patch_features_shape)) * np.dtype(_features_dtype).itemsize)
-    )
-
-    shm_segments_to_cleanup.append(patch_features_shm)
-
-    patch_features = np.ndarray(patch_features_shape, _features_dtype, buffer=patch_features_shm.buf)
-    patch_features.fill(0)
-
-    raw_features_shm = None
-    raw_features = None
-    if return_raw_features:
-        raw_features_shm = shared_memory.SharedMemory(
-            create=True, size=(int(np.prod(raw_features_shape)) * np.dtype(_raw_features_dtype).itemsize)
+        pipeline_hash_lbp_codes = __create_pipeline_hash(
+            "fastlbp-cuda", [str(img_data.shape), chunksize, mask_tag, mask_method_tag]
         )
-        shm_segments_to_cleanup.append(raw_features_shm)
-        raw_features = np.ndarray(raw_features_shape, _raw_features_dtype, buffer=raw_features_shm.buf)
-        raw_features.fill(0)
+        pipeline_name = f"{img_name}-fastlbp-cuda-{pipeline_hash}"
+        pipeline_name_lbp_codes = f"{img_name}-fastlbp-cuda-{pipeline_hash_lbp_codes}"
+        caller = f"{caller}({pipeline_hash})"
 
-    __register_cleanup(log, shm_segments_to_cleanup)
+        __log_fastlbp_setup(
+            caller,
+            img_data_shape=img_data.shape,
+            radii_list=radii_list,
+            npoints_list=npoints_list,
+            patchsize=patchsize,
+            chunksize=chunksize,
+            max_ram=max_ram,
+            img_name=img_name,
+            histograms_cache_dir=histograms_cache_dir,
+            lbp_codes_cache_dir=lbp_codes_cache_dir,
+            savefile=savefile,
+        )
+        __get_optimal_ram(max_ram)
 
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): shared memory created")
+        output_abspath = None
+        if savefile:
+            output_abspath, early = __check_output_destination(savefile, caller, pipeline_hash, overwrite_output)
+            if early is not None:
+                return early, None
 
-    jobs["img_shm_name"] = input_img_shm.name
-    # jobs['img_mask_shm_name'] = img_mask_shm.name if img_mask_shm is not None else ""
-    jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
-    jobs["img_pixel_dtype"] = input_img_np.dtype  # note: always uint8
-    jobs["img_shape_0"] = input_img_np.shape[0]  # nchannels
-    jobs["img_shape_1"] = input_img_np.shape[1]  # h
-    jobs["img_shape_2"] = input_img_np.shape[2]  # w
-    jobs["output_shm_name"] = patch_features_shm.name
-    jobs["raw_output_shm_name"] = None if raw_features_shm is None else raw_features_shm.name
+        t = time.perf_counter()
+        h, w, nchannels = img_data.shape
+        nprows, npcols = h // patchsize, w // patchsize
+        nfeatures_per_channel = int(np.sum(np.asarray(npoints_list) + 2))
+        total_nfeatures = nfeatures_per_channel * nchannels
+        total_raw_nfeatures = len(npoints_list) * nchannels
 
-    # Sort jobs starting from the longest ones, i.e. from larger radii to smaller ones.
-    # `level=1` values are radii
-    jobs.sort_index(level=1, ascending=False, inplace=True)
+        row_idx, col_idx, row_dims, col_dims, chunksize = __chunk_grid(h, w, nprows, npcols, patchsize, chunksize)
 
-    if jobs_csv_savefile is not None:
-        jobs_csv_savedir = os.path.dirname(jobs_csv_savefile)
-        if jobs_csv_savedir:
-            os.makedirs(jobs_csv_savedir, exist_ok=True)
-        jobs.to_csv(jobs_csv_savefile)
+        jobs = __jobs_from_product(
+            {
+                "channel": range(nchannels),
+                "radius": list(radii_list),
+                "chunk_origin_0": row_idx,
+                "chunk_origin_1": col_idx,
+            },
+            radii_list,
+            npoints_list,
+            nfeatures_per_channel,
+        )
+        __fill_in_chunk_columns(jobs, row_idx, col_idx, row_dims, col_dims)
+        # one raw feature layer per (channel, radius)
+        jobs["raw_output_dimension"] = jobs["channel"] * len(radii_list) + jobs["radius_index"]
+        jobs["img_name"] = img_name
+        jobs["label"] = jobs.apply(lambda row: __chunk_label(img_name, row), axis="columns")
+        jobs["pixel_cache_label"] = jobs.apply(lambda row: __chunk_label(img_name + "_lbp_codes", row), axis="columns")
+        jobs["patchsize"] = patchsize
+        jobs["chunksize"] = chunksize
+        jobs["total_nfeatures"] = total_nfeatures
+        jobs["total_raw_nfeatures"] = total_raw_nfeatures
+        __fill_in_cache_paths(jobs, "tmp_fpath", "label", pipeline_name, histograms_cache_dir)
+        __fill_in_cache_paths(
+            jobs, "tmp_fpath_pixel", "pixel_cache_label", pipeline_name_lbp_codes, lbp_codes_cache_dir
+        )
 
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): creating a list of jobs took {time.perf_counter()-t:.5g}s")
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): jobs:")
-    log.info(jobs.head())
-    log.info(f"Jobs DataFrame shape: {jobs.shape}")
+        patch_mask = __patch_mask_from_inputs(nprows, npcols, patchsize, mask_method, img_mask, img_patch_mask)
 
-    # assert jobs.isna().sum().sum() == 0
+        with __SharedArrays() as shm:
+            input_img_shm, input_img_np = shm.create((nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0))
+            patch_mask_shm = None
+            if patch_mask is not None:
+                patch_mask_shm, _ = shm.create(patch_mask.shape, np.uint8, copy_from=patch_mask)
+            features_shm, features = shm.create((nprows, npcols, total_nfeatures), _features_dtype)
+            raw_shm, raw_features = None, None
+            if return_raw_features:
+                raw_shm, raw_features = shm.create((h, w, total_raw_nfeatures), _raw_features_dtype)
 
-    # compute
+            __fill_in_image_shm(jobs, input_img_shm, input_img_np)
+            jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
+            jobs["output_shm_name"] = features_shm.name
+            jobs["raw_output_shm_name"] = raw_shm.name if raw_shm is not None else ""
+            jobs = __finalize_jobs(jobs, jobs_csv_savefile, caller, t)
 
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): start computation")
-    t0 = time.perf_counter()
+            log.info(f"{caller}: start computation")
+            t0 = time.perf_counter()
+            __run_jobs(__cuda_worker_fastlbp, jobs, ncpus=1)
+            log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s. Start saving")
 
-    for rrow in jobs.iterrows():
-        __cuda_worker_fastlbp(rrow)
+            raw_result = raw_features.copy() if raw_features is not None else None
+            if savefile:
+                np.save(output_abspath, features)
+                result = FastlbpResult(output_abspath, patch_mask)
+            else:
+                result = features.copy()
+            del features, raw_features, input_img_np
 
-    t_elapsed = time.perf_counter() - t0
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): computation finished in {t_elapsed:.5g}s. Start saving")
-
-    # save results
-    lbp_result = None
-
-    raw_lbp_result = None
-    if raw_features is not None:
-        raw_lbp_result = raw_features.copy()  # DEBUG
-
-    if savefile:
-        np.save(output_fpath, patch_features)
-    else:
-        lbp_result = patch_features.copy()
-
-    input_img_shm.unlink()
-    input_img_shm.close()
-    patch_features_shm.unlink()
-    patch_features_shm.close()
-
-    if raw_features_shm is not None:
-        raw_features_shm.unlink()
-        raw_features_shm.close()
-
-    # if img_mask_shm is not None:
-    #     img_mask_shm.unlink()
-    if patch_mask_shm is not None:
-        patch_mask_shm.unlink()
-        patch_mask_shm.close()
-
-    log.info(f"run_cuda_fastlbp({pipeline_hash}): shared memory unlinked. Goodbye")
-
-    # reset logger to its original level
-    log.setLevel(DEFAULT_LEVEL)
-
-    if savefile:
-        return FastlbpResult(output_abspath, patch_mask), raw_lbp_result
-    else:
-        return lbp_result, raw_lbp_result
+        log.info(f"{caller}: shared memory unlinked. Goodbye")
+        return result, raw_result

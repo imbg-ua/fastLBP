@@ -63,6 +63,9 @@ jobs:
           --user
 
       - name: Build a binary wheel and a source tarball
+        # fail the release instead of silently publishing CPU-only wheels if the CUDA build breaks
+        env:
+          FASTLBP_CUDA: "1"
         run: python3 -m build
 
       - name: Repair the wheel

@@ -19,17 +19,18 @@ FastLBP is tested with Python 3.11 on Windows 10, Debian 11, and Ubuntu 22.04
 Python requirements are:
 
 - numpy >= 1.26.0
-- Cython (to build the binary modules, will be optional in the future)
-- scikit-image >= 0.22.0 (mostly for testing, we plan making this requirement optional in the future)
+- Cython >= 3 (build-time only)
+- scikit-image >= 0.22.0 and scipy
 - pandas >= 2.1.1
 - psutil
+- optional: a CUDA toolkit (build-time) and an NVIDIA GPU (run-time) for `run_cuda_fastlbp`
 
 ## Installation
 
 - Activate or create a Python 3.11 environment (e.g. using `conda create -y -n p11 python=3.11 && conda activate p11`)
 - Verify you are using the right env
   - `python --version` and `pip --version`
-- Install a stable version from PyPI  
+- Install a stable version from PyPI
   `pip install fastlbp`
 - Or build the latest version from sources
   ```
@@ -38,39 +39,60 @@ Python requirements are:
   # git checkout <branchname> # if you need a specific branch
   pip install . # this will install the fastlbp package in the current env
   ```
-- You can use `import fastlbp as fastlbp` now
+- You can use `import fastlbp` now
 
-### GPU (CUDA) optional install
+### GPU (CUDA) support
 
-- CPU-only install (default):
-  ```bash
-  pip install fastlbp
-  ```
-- GPU build (opt-in): ensure CUDA is discoverable by setting `CUDA_HOME` (or having `nvcc` on PATH) and install the extra:
-  ```bash
-  export CUDA_HOME=/usr/local/cuda  # adjust to your CUDA install
-  pip install fastlbp
-  ```
-- To hard-require CUDA and fail if not found, set:
-  ```bash
-  FORCE_CUDA=1 pip install fastlbp
-  ```
+GPU support is optional and is decided **when fastlbp is built**. Check what you have with:
 
-If CUDA isn’t detected, the build will proceed with CPU-only features. At runtime, you can check availability:
+```bash
+python -c "import fastlbp; fastlbp.show_config()"
+```
 
 ```python
 import fastlbp
-fastlbp.fastlbp.is_cuda_available()  # -> True/False
+fastlbp.is_cuda_available()     # True if the CUDA extension is built AND a GPU/driver is usable
+fastlbp.cuda_build_available()  # True if the CUDA extension is built (even without a GPU)
+features, _ = fastlbp.run_cuda_fastlbp(img, radii, npoints, patchsize=50)
 ```
 
-## Testing
+When building from source (`pip install .`, or `pip install --no-binary fastlbp fastlbp`), the build is controlled by `FASTLBP_CUDA`:
 
+| `FASTLBP_CUDA`           | behaviour                                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------------------------- |
+| unset / `auto` (default) | build the GPU extension if a CUDA toolkit is found; otherwise (or if `nvcc` fails) build CPU-only |
+| `1` / `on` / `force`     | CUDA is required: fail the installation if the toolkit is missing or the CUDA compilation fails   |
+| `0` / `off`              | never build the GPU extension                                                                     |
+
+The CUDA toolkit is looked up in `CUDA_HOME`/`CUDA_PATH`, then `nvcc` on `PATH`, `$CONDA_PREFIX`, and `/usr/local/cuda`.
+Set `FASTLBP_CUDA_ARCH="75;86;89"` to compile for specific GPU architectures (default: nvcc's default).
+The legacy `FORCE_CUDA=1` still works and means `FASTLBP_CUDA=1`.
+
+```bash
+# GPU build from source, fail loudly if CUDA cannot be used
+FASTLBP_CUDA=1 CUDA_HOME=/usr/local/cuda pip install -v --no-binary fastlbp fastlbp
+
+# CPU-only build from source
+FASTLBP_CUDA=0 pip install .
 ```
-# in repo root
-conda activate fastlbp
-pip install -e .
-python -m unittest
+
+Use `pip install -v` to see the `[fastlbp build]` messages that explain whether GPU support was enabled and why.
+Note that `FASTLBP_CUDA`/`CUDA_HOME` have no effect if pip installs a prebuilt wheel from PyPI;
+use `--no-binary fastlbp` to force a source build.
+
+## Development
+
+```bash
+pip install -e ".[dev]"   # or ".[test]" for tests only
+pre-commit install --install-hooks -t pre-commit -t pre-push
+
+python -m pytest           # fast tests
+python -m pytest -m slow   # long-running tests
+pre-commit run --all-files # formatters (black, isort, prettier) and linters (ruff, cython-lint)
 ```
+
+The CUDA pipeline logic is tested on every machine by substituting the CPU kernel for the GPU one;
+tests of the real CUDA kernel run only when a GPU is available.
 
 ## Bug reporting
 

@@ -1,10 +1,8 @@
-import numpy as np
 from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = None
+import fastlbp
 
-### if installed as pip package
-import fastlbp as fastlbp
+Image.MAX_IMAGE_PIXELS = None
 
 
 def main():
@@ -31,15 +29,19 @@ def main():
     features_details = fastlbp.get_all_features_details(3, radii_list, npoints_list)
     print("\n".join(map(str, features_details)))
 
+    # GPU version (if fastlbp was built with CUDA and a GPU is available)
+    if fastlbp.is_cuda_available():
+        features, _ = fastlbp.run_cuda_fastlbp(img_data, radii_list, npoints_list, patchsize)
+        print("GPU features shape:", features.shape)
+
     output_abs_path, mask = fastlbp.run_fastlbp(
         img_data,
         radii_list,
         npoints_list,
         patchsize,
         ncpus=-1,
-        outfile_name="lbp_features.npy",  # output file name, will be in the ./data/out
+        savefile="data/out/lbp_features.npy",  # omit `savefile` to get the features as an in-memory array
         img_name="whitenoise",  # human-friendly name, optional
-        save_intermediate_results=False,  # do not use cache
         overwrite_output=True,  # no error if output file already exists
     )
 

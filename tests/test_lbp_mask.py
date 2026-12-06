@@ -7,7 +7,7 @@ from fastlbp.lbp import (
     uniform_lbp_uint8_masked,
     uniform_lbp_uint8_patch_masked,
 )
-from fastlbp.utils import get_patch, load_sample_image, patchify_image_mask
+from fastlbp.utils import load_sample_image, patchify_image_mask
 
 
 class TestMaskUtils(unittest.TestCase):

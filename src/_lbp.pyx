@@ -5,7 +5,6 @@
 import numpy as np
 
 cimport numpy as cnp
-from libc.math cimport cos, sin
 
 # from .._shared.interpolation cimport bilinear_interpolation, round
 # from .._shared.transform cimport integrate
@@ -52,7 +51,7 @@ ctypedef fused np_real_numeric:
 ctypedef fused np_numeric:
     np_real_numeric
     np_complexes
-    
+
 
 
 #
@@ -263,11 +262,11 @@ cdef inline void bilinear_interpolation_absolute(
         np_floats r, np_floats c, np_floats abs_r, np_floats abs_c, char mode, np_real_numeric cval,
         np_real_numeric_out* out) noexcept nogil:
     """Bilinear interpolation at a given position in the image using global pixel coordinates
-    to eliminate numerical errors from floating-point arithmetic. 
+    to eliminate numerical errors from floating-point arithmetic.
 
     This function is particularly needed for chunked image processing. Using relative pixel coordinates
     for each chunk results in discrepancies in interpolated values compared to the LBP features
-    of the same region obtained from processing the whole image.  
+    of the same region obtained from processing the whole image.
 
     Parameters
     ----------
@@ -300,7 +299,7 @@ cdef inline void bilinear_interpolation_absolute(
 
     abs_minr = <long>floor(abs_r)
     abs_minc = <long>floor(abs_c)
-    
+
     dr = abs_r - abs_minr
     dc = abs_c - abs_minc
 
@@ -536,7 +535,6 @@ def _uniform_lbp_uint8(cnp.uint8_t[:, ::1] image, int P, cnp.float64_t R):
 
     cdef cnp.uint16_t lbp
     cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
 
     with nogil:
         for r in range(image.shape[0]):
@@ -569,11 +567,11 @@ def _uniform_lbp_uint8(cnp.uint8_t[:, ::1] image, int P, cnp.float64_t R):
 
     return np.asarray(output)
 
-def _uniform_lbp_uint8_padded_absolute(cnp.uint8_t[:, ::1] image, int P, cnp.float64_t R, 
+def _uniform_lbp_uint8_padded_absolute(cnp.uint8_t[:, ::1] image, int P, cnp.float64_t R,
                                        Py_ssize_t abs_r, Py_ssize_t abs_c,
                                        Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right):
 
-    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the 
+    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the
     # use of the absolute coordinates representing the origin of the image
 
     # local position of texture elements
@@ -596,7 +594,6 @@ def _uniform_lbp_uint8_padded_absolute(cnp.uint8_t[:, ::1] image, int P, cnp.flo
 
     cdef cnp.uint16_t lbp
     cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
 
     with nogil:
         for r in range(top, image.shape[0] - bottom):
@@ -630,11 +627,11 @@ def _uniform_lbp_uint8_padded_absolute(cnp.uint8_t[:, ::1] image, int P, cnp.flo
     return np.asarray(output)
 
 
-def _uniform_lbp_uint8_padded_absolute_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] mask, int P, cnp.float64_t R, 
+def _uniform_lbp_uint8_padded_absolute_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] mask, int P, cnp.float64_t R,
                                        Py_ssize_t abs_r, Py_ssize_t abs_c,
                                        Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right):
 
-    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the 
+    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the
     # use of the absolute coordinates representing the origin of the image
 
     # local position of texture elements
@@ -656,7 +653,6 @@ def _uniform_lbp_uint8_padded_absolute_masked(cnp.uint8_t[:, ::1] image, cnp.uin
 
     cdef cnp.uint16_t lbp
     cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
 
     with nogil:
         for r in range(top, image.shape[0] - bottom):
@@ -664,7 +660,7 @@ def _uniform_lbp_uint8_padded_absolute_masked(cnp.uint8_t[:, ::1] image, cnp.uin
 
                 if mask[r - top, c - bottom] == 0:
                     continue
-                
+
                 for i in range(P):
                     # types are [ image/cval, r/c, out ]
                     bilinear_interpolation_absolute[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
@@ -694,12 +690,12 @@ def _uniform_lbp_uint8_padded_absolute_masked(cnp.uint8_t[:, ::1] image, cnp.uin
     return np.asarray(output)
 
 
-def _uniform_lbp_uint8_padded_absolute_patch_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] patch_mask, 
-                                       int patchsize, int P, cnp.float64_t R, 
+def _uniform_lbp_uint8_padded_absolute_patch_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] patch_mask,
+                                       int patchsize, int P, cnp.float64_t R,
                                        Py_ssize_t abs_r, Py_ssize_t abs_c,
                                        Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right):
 
-    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the 
+    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the
     # use of the absolute coordinates representing the origin of the image
 
     # local position of texture elements
@@ -721,7 +717,6 @@ def _uniform_lbp_uint8_padded_absolute_patch_masked(cnp.uint8_t[:, ::1] image, c
 
     cdef cnp.uint16_t lbp
     cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
 
     # current patch row/col and an internal counter
     cdef Py_ssize_t patch_rows = (rows - top - bottom) / patchsize
@@ -794,7 +789,6 @@ def _uniform_lbp_uint8_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] mas
 
     cdef cnp.uint16_t lbp
     cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
 
     with nogil:
         for r in range(image.shape[0]):
@@ -850,7 +844,6 @@ def _uniform_lbp_uint8_patch_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::
 
     cdef cnp.uint16_t lbp
     cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
 
     # current patch row/col and an internal counter
     cdef Py_ssize_t patch_rows = rows/patchsize
@@ -871,7 +864,7 @@ def _uniform_lbp_uint8_patch_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::
                     for pci in range(patchsize):
                         r = r0 + pri
                         c = c0 + pci
-                        
+
                         for i in range(P):
                             # types are [ image/cval, r/c, out ]
                             bilinear_interpolation[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
