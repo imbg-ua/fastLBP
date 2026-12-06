@@ -3,6 +3,7 @@ import logging
 import numbers
 import os
 import time
+import warnings
 from collections import namedtuple
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ import pandas as pd
 import psutil
 from numpy.typing import ArrayLike, NDArray
 
+from ._lbp import openmp_enabled
 from .common import _features_dtype, _raw_features_dtype
 from .utils import (
     cleanup_shared_memory,
@@ -20,7 +22,6 @@ from .utils import (
     patchify_image_mask,
 )
 from .workers import (
-    __chunked_worker_fastlbp,
     __cuda_worker_fastlbp,
     __single_patch_fastlbp_worker,
     __worker_fastlbp,
@@ -294,21 +295,44 @@ def __finalize_jobs(jobs: pd.DataFrame, jobs_csv_savefile: str | None, caller: s
     return jobs
 
 
-def __run_jobs(worker, jobs: pd.DataFrame, ncpus: int):
-    if ncpus == 1:
+def __split_cpus(ncpus: int, njobs: int) -> tuple[int, int]:
+    """
+    Split `ncpus` into (number of worker processes, OpenMP threads per job).
+
+    Processes parallelise over jobs; leftover CPUs are used as threads inside each job
+    (only if the extension was built with OpenMP).
+    """
+    nprocs = max(1, min(ncpus, njobs))
+    nthreads = max(1, ncpus // nprocs) if openmp_enabled() else 1
+    return nprocs, nthreads
+
+
+def __init_worker(level: int):
+    log.setLevel(level)
+
+
+def __run_jobs(worker, jobs: pd.DataFrame, nprocs: int, in_process: bool = False):
+    if in_process:
         # no need to spawn processes; also gives readable tracebacks
         return [worker(row) for row in jobs.iterrows()]
-    with Pool(ncpus) as pool:
+    # NOTE: the parent process never runs multithreaded (OpenMP) kernels itself,
+    # so forked workers do not inherit an initialised OpenMP runtime.
+    with Pool(nprocs, initializer=__init_worker, initargs=(log.level,)) as pool:
         return pool.map(func=worker, iterable=jobs.iterrows(), chunksize=1)
 
 
 def __chunk_grid(h: int, w: int, nprows: int, npcols: int, patchsize: int, chunksize: int | None):
-    """Return row/col chunk indices and their pixel sizes."""
-    if chunksize is None:
-        return [0], [0], [h], [w], max(nprows, npcols)
+    """
+    Return row/col chunk indices, their sizes in pixels and the effective chunksize (in patches).
 
-    if int(chunksize) != chunksize or chunksize < 1:
-        raise ValueError(f"chunksize must be a positive integer, got {chunksize}")
+    If `chunksize` is None or covers all patches, the whole image (including trailing pixels that do not form
+    a full patch) is a single chunk.
+    """
+    if chunksize is not None and (int(chunksize) != chunksize or chunksize < 1):
+        raise ValueError(f"chunksize must be a positive integer or None, got {chunksize}")
+    if chunksize is None or chunksize >= max(nprows, npcols):
+        return [0], [0], [h], [w], max(nprows, npcols)
+    chunksize = int(chunksize)
 
     def axis(npatches):
         n_full = npatches // chunksize
@@ -415,6 +439,7 @@ def run_fastlbp(
     histograms_cache_dir: str | None = None,
     lbp_codes_cache_dir: str | None = None,
     verbosity: int = 1,
+    chunksize: int | None = None,
 ) -> FastlbpResult | np.ndarray:
     """
     Run multiradii multichannel FastLBP feature extraction.
@@ -428,7 +453,10 @@ def run_fastlbp(
     An Nth lbp run consists of computing lbp codes (with parameters R_N and P_N) for each image pixel;
     and then computing a histogram of lbp codes for each (patchsize, patchsize) patch of the image.
 
-    Computation starts with the heaviest jobs (largest radii) and ends with quickest ones.
+    The work is split into (channel, radius, chunk) jobs, where a chunk is a square of
+    (chunksize x chunksize) patches. By default the whole image is a single chunk.
+    Jobs run in parallel processes, starting with the heaviest ones (largest radii); CPUs left over when there
+    are fewer jobs than `ncpus` are used as threads inside each job (if fastlbp was built with OpenMP).
 
     ## Parameters:
 
@@ -442,10 +470,8 @@ def run_fastlbp(
     The patch size should be larger than a typical size of texture elements, but small enough to capture
     transitions between different textures.
 
-    `ncpus`: int. A number of parallel processes to create. More processes means less execution time
-    but more memory usage. It is not recomended to set `ncpus` greater than the number of physical processors
-    in your system.
-    Use value `-1` to use all available physical CPUs (determined using `psutil`).
+    `ncpus`: int. The number of CPUs to use. It is not recommended to set `ncpus` greater than the number of
+    physical processors in your system. Use value `-1` to use all available physical CPUs (determined using `psutil`).
 
     `img_mask`: optional, np.array of size (h,w) and dtype=np.uint8. If `img_mask` is provided,
     the function will downscale it to a patch mask using specified `mask_method`
@@ -471,11 +497,16 @@ def run_fastlbp(
     `histograms_cache_dir`: optional directory to cache per-job patch histograms. If the computation
     is interrupted, cache allows to continue from the latest successful job. Another use case is when you need
     more radii and want to compute only the new ones.
-    Cache id is img_data.shape, img_name, patchsize and mask settings (not the image contents!).
+    Cache id is img_data.shape, img_name, patchsize, chunksize and mask settings (not the image contents!).
 
-    `lbp_codes_cache_dir`: optional directory to cache per-pixel LBP codes (can be reused with other patch sizes).
+    `lbp_codes_cache_dir`: optional directory to cache per-pixel LBP codes. With a single chunk and no mask,
+    the codes do not depend on `patchsize`, so they are reused when you change the patch size.
 
     `verbosity`: 1 (warnings only, default) .. 4 (debug).
+
+    `chunksize`: int or None (default). Chunk size in patches. None means the whole image is a single chunk.
+    Smaller chunks give more, smaller jobs: better load balancing and lower memory per job for large images.
+    The result does not depend on `chunksize`.
 
     ## Returns:
 
@@ -495,139 +526,27 @@ def run_fastlbp(
         log.info(f"{caller}: initial setup...")
 
         img_name = __sanitize_img_name(img_name)
-
-        # this way pipelines with different ncpus/radii/npoints can reuse tmp files
-        # if patchsize, img name and version are the same
-        mask_tag = "mask" if img_mask is not None else "no_mask"
-        mask_method_tag = mask_method if img_mask is not None else ""
-        pipeline_hash = __create_pipeline_hash("fastlbp", [str(img_data.shape), patchsize, mask_tag, mask_method_tag])
-        # NOTE: both caches live under `pipeline_name` (which includes the patch size). LBP codes computed
-        # with a patch mask depend on the patch size, so they cannot be shared across patch sizes.
-        pipeline_name = f"{img_name}-fastlbp-{pipeline_hash}"
-        caller = f"{caller}({pipeline_hash})"
-
-        __log_fastlbp_setup(
-            caller,
-            img_data_shape=img_data.shape,
-            radii_list=radii_list,
-            npoints_list=npoints_list,
-            patchsize=patchsize,
-            ncpus=ncpus,
-            max_ram=max_ram,
-            img_name=img_name,
-            histograms_cache_dir=histograms_cache_dir,
-            lbp_codes_cache_dir=lbp_codes_cache_dir,
-            savefile=savefile,
-        )
-
-        ncpus = __get_optimal_ncpus(ncpus)
-        __get_optimal_ram(max_ram)
-
-        output_abspath = None
-        if savefile:
-            output_abspath, early = __check_output_destination(savefile, caller, pipeline_hash, overwrite_output)
-            if early is not None:
-                return early
-
-        log.info(f"{caller}: initial setup took {time.perf_counter()-t:.5g}s. Creating a list of jobs...")
-        t = time.perf_counter()
-
         h, w, nchannels = img_data.shape
         nprows, npcols = h // patchsize, w // patchsize
-        nfeatures_per_channel = int(np.sum(np.asarray(npoints_list) + 2))
-        total_nfeatures = nfeatures_per_channel * nchannels
-
-        jobs = __jobs_from_product(
-            {"channel": range(nchannels), "radius": list(radii_list)}, radii_list, npoints_list, nfeatures_per_channel
-        )
-        jobs["img_name"] = img_name
-        jobs["label"] = [f"{img_name}_c{c}_r{r}_p{p}" for (c, r), p in zip(jobs.index, jobs["npoints"])]
-        jobs["pixel_cache_label"] = [
-            f"{img_name}_lbp_codes_c{c}_r{r}_p{p}" for (c, r), p in zip(jobs.index, jobs["npoints"])
-        ]
-        jobs["patchsize"] = patchsize
-        jobs["total_nfeatures"] = total_nfeatures
-        __fill_in_cache_paths(jobs, "tmp_fpath", "label", pipeline_name, histograms_cache_dir)
-        __fill_in_cache_paths(jobs, "tmp_fpath_pixel", "pixel_cache_label", pipeline_name, lbp_codes_cache_dir)
-
-        patch_mask = __patch_mask_from_inputs(nprows, npcols, patchsize, mask_method, img_mask, img_patch_mask)
-
-        with __SharedArrays() as shm:
-            # Channels go first, then h and w, so that each channel is a contiguous 2d array.
-            input_img_shm, input_img_np = shm.create((nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0))
-            patch_mask_shm = None
-            if patch_mask is not None:
-                patch_mask_shm, _ = shm.create(patch_mask.shape, np.uint8, copy_from=patch_mask)
-            features_shm, features = shm.create((nprows, npcols, total_nfeatures), _features_dtype)
-
-            __fill_in_image_shm(jobs, input_img_shm, input_img_np)
-            jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
-            jobs["output_shm_name"] = features_shm.name
-            jobs = __finalize_jobs(jobs, jobs_csv_savefile, caller, t)
-
-            log.info(f"{caller}: start computation")
-            t0 = time.perf_counter()
-            __run_jobs(__worker_fastlbp, jobs, ncpus)
-            log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s. Start saving")
-
-            if savefile:
-                np.save(output_abspath, features)
-                result = FastlbpResult(output_abspath, patch_mask)
-            else:
-                result = features.copy()
-            del features, input_img_np
-
-        log.info(f"{caller}: shared memory unlinked. Goodbye")
-        return result
-
-
-def run_chunked_fastlbp(
-    img_data: ArrayLike,
-    radii_list: ArrayLike,
-    npoints_list: ArrayLike,
-    patchsize: int,
-    ncpus: int,
-    chunksize: int = 20,
-    img_mask=None,
-    img_patch_mask=None,
-    mask_method="any",
-    max_ram=None,
-    img_name="img_chunked",
-    savefile: str = "",
-    overwrite_output: bool = False,
-    jobs_csv_savefile: str | None = None,
-    histograms_cache_dir: str | None = None,
-    lbp_codes_cache_dir: str | None = None,
-    verbosity: int = 1,
-) -> FastlbpResult | np.ndarray:
-    """
-    Same as `run_fastlbp`, but the image is split into chunks of (chunksize x chunksize) patches and
-    each worker processes a single (channel, radius, chunk) job.
-
-    Each chunk is padded by `radius + 1` pixels so that the LBP codes at chunk borders are identical
-    to the codes computed on the whole image. This gives better load balancing and lower per-worker memory
-    usage for large images.
-
-    `chunksize`: int, default 20. Chunk size in patches.
-
-    See `run_fastlbp` for the description of other parameters and of the return value.
-    """
-    caller = "run_chunked_fastlbp"
-    with __verbosity(verbosity):
-        img_data = __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask, img_patch_mask)
-        t = time.perf_counter()
-        log.info(f"{caller}: initial setup...")
-
-        img_name = __sanitize_img_name(img_name)
+        row_idx, col_idx, row_dims, col_dims, chunksize = __chunk_grid(h, w, nprows, npcols, patchsize, chunksize)
+        single_chunk = len(row_idx) == 1 and len(col_idx) == 1
 
         mask_tag = "mask" if img_mask is not None else "no_mask"
         mask_method_tag = mask_method if img_mask is not None else ""
-        # In the chunked version, chunks consist of a whole number of patches, so changing the patch size
-        # alters the splitting pattern and the shape of the cached lbp codes. Hence the same hash for both caches.
+        using_mask = img_mask is not None or img_patch_mask is not None
         pipeline_hash = __create_pipeline_hash(
             "fastlbp-chunked", [str(img_data.shape), patchsize, chunksize, mask_tag, mask_method_tag]
         )
         pipeline_name = f"{img_name}-fastlbp-chunked-{pipeline_hash}"
+        # LBP codes of a single unmasked chunk (= the whole image) do not depend on the patch size,
+        # so they are cached under a patch-size independent name and reused across patch sizes.
+        # Otherwise the codes depend on the patch size (chunk geometry, patch mask) and are cached per pipeline.
+        shareable_codes = single_chunk and not using_mask
+        if shareable_codes:
+            codes_hash = __create_pipeline_hash("fastlbp-lbp-codes", [str(img_data.shape)])
+            codes_pipeline_name = f"{img_name}-fastlbp-lbp-codes-{codes_hash}"
+        else:
+            codes_pipeline_name = pipeline_name
         caller = f"{caller}({pipeline_hash})"
 
         __log_fastlbp_setup(
@@ -657,12 +576,8 @@ def run_chunked_fastlbp(
         log.info(f"{caller}: initial setup took {time.perf_counter()-t:.5g}s. Creating a list of jobs...")
         t = time.perf_counter()
 
-        h, w, nchannels = img_data.shape
-        nprows, npcols = h // patchsize, w // patchsize
         nfeatures_per_channel = int(np.sum(np.asarray(npoints_list) + 2))
         total_nfeatures = nfeatures_per_channel * nchannels
-
-        row_idx, col_idx, row_dims, col_dims, chunksize = __chunk_grid(h, w, nprows, npcols, patchsize, chunksize)
 
         jobs = __jobs_from_product(
             {
@@ -678,16 +593,28 @@ def run_chunked_fastlbp(
         __fill_in_chunk_columns(jobs, row_idx, col_idx, row_dims, col_dims)
         jobs["img_name"] = img_name
         jobs["label"] = jobs.apply(lambda row: __chunk_label(img_name, row), axis="columns")
-        jobs["pixel_cache_label"] = jobs.apply(lambda row: __chunk_label(img_name + "_lbp_codes", row), axis="columns")
+        if shareable_codes:
+            jobs["pixel_cache_label"] = [
+                f"{img_name}_lbp_codes_c{idx[0]}_r{idx[1]}_p{p}" for idx, p in zip(jobs.index, jobs["npoints"])
+            ]
+        else:
+            jobs["pixel_cache_label"] = jobs.apply(
+                lambda row: __chunk_label(img_name + "_lbp_codes", row), axis="columns"
+            )
         jobs["patchsize"] = patchsize
         jobs["chunksize"] = chunksize
         jobs["total_nfeatures"] = total_nfeatures
         __fill_in_cache_paths(jobs, "tmp_fpath", "label", pipeline_name, histograms_cache_dir)
-        __fill_in_cache_paths(jobs, "tmp_fpath_pixel", "pixel_cache_label", pipeline_name, lbp_codes_cache_dir)
+        __fill_in_cache_paths(jobs, "tmp_fpath_pixel", "pixel_cache_label", codes_pipeline_name, lbp_codes_cache_dir)
+
+        nprocs, nthreads = __split_cpus(ncpus, len(jobs))
+        jobs["num_threads"] = nthreads
+        log.info(f"{caller}: {len(jobs)} jobs, {nprocs} processes x {nthreads} threads")
 
         patch_mask = __patch_mask_from_inputs(nprows, npcols, patchsize, mask_method, img_mask, img_patch_mask)
 
         with __SharedArrays() as shm:
+            # Channels go first, then h and w, so that each channel is a contiguous 2d array.
             input_img_shm, input_img_np = shm.create((nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0))
             patch_mask_shm = None
             if patch_mask is not None:
@@ -701,7 +628,7 @@ def run_chunked_fastlbp(
 
             log.info(f"{caller}: start computation")
             t0 = time.perf_counter()
-            __run_jobs(__chunked_worker_fastlbp, jobs, ncpus)
+            __run_jobs(__worker_fastlbp, jobs, nprocs, in_process=(nprocs == 1 and nthreads == 1))
             log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s. Start saving")
 
             if savefile:
@@ -713,6 +640,56 @@ def run_chunked_fastlbp(
 
         log.info(f"{caller}: shared memory unlinked. Goodbye")
         return result
+
+
+def run_chunked_fastlbp(
+    img_data: ArrayLike,
+    radii_list: ArrayLike,
+    npoints_list: ArrayLike,
+    patchsize: int,
+    ncpus: int,
+    chunksize: int | None = 20,
+    img_mask=None,
+    img_patch_mask=None,
+    mask_method="any",
+    max_ram=None,
+    img_name="img_chunked",
+    savefile: str = "",
+    overwrite_output: bool = False,
+    jobs_csv_savefile: str | None = None,
+    histograms_cache_dir: str | None = None,
+    lbp_codes_cache_dir: str | None = None,
+    verbosity: int = 1,
+) -> FastlbpResult | np.ndarray:
+    """
+    Deprecated: use `run_fastlbp(..., chunksize=...)`, which is the same pipeline.
+
+    Kept for backward compatibility (with the old defaults `chunksize=20`, `img_name="img_chunked"`).
+    """
+    warnings.warn(
+        "run_chunked_fastlbp() is deprecated, use run_fastlbp(..., chunksize=...) instead",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return run_fastlbp(
+        img_data,
+        radii_list,
+        npoints_list,
+        patchsize,
+        ncpus,
+        img_mask=img_mask,
+        img_patch_mask=img_patch_mask,
+        mask_method=mask_method,
+        max_ram=max_ram,
+        img_name=img_name,
+        savefile=savefile,
+        overwrite_output=overwrite_output,
+        jobs_csv_savefile=jobs_csv_savefile,
+        histograms_cache_dir=histograms_cache_dir,
+        lbp_codes_cache_dir=lbp_codes_cache_dir,
+        verbosity=verbosity,
+        chunksize=chunksize,
+    )
 
 
 def run_patch_fastlbp(
@@ -779,7 +756,8 @@ def run_patch_fastlbp(
 
             log.info(f"{caller}: start computation")
             t0 = time.perf_counter()
-            raw_lbp_codes = __run_jobs(__single_patch_fastlbp_worker, jobs, ncpus)
+            nprocs = max(1, min(ncpus, len(jobs)))
+            raw_lbp_codes = __run_jobs(__single_patch_fastlbp_worker, jobs, nprocs, in_process=(nprocs == 1))
             log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s.")
 
             result = [per_patch[cc][1].copy() for cc in patch_coordinates_list]
@@ -922,7 +900,7 @@ def run_cuda_fastlbp(
 
             log.info(f"{caller}: start computation")
             t0 = time.perf_counter()
-            __run_jobs(__cuda_worker_fastlbp, jobs, ncpus=1)
+            __run_jobs(__cuda_worker_fastlbp, jobs, nprocs=1, in_process=True)
             log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s. Start saving")
 
             raw_result = raw_features.copy() if raw_features is not None else None

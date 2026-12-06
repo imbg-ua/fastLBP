@@ -36,6 +36,7 @@ def show_config() -> dict:
     info = {
         "fastlbp": __version__,
         "numpy": np.__version__,
+        "openmp": lbp.openmp_enabled(),
         "cuda_extension_built": cuda_build_available(),
         "cuda_devices": 0,
     }

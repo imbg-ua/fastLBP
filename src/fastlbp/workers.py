@@ -19,10 +19,8 @@ import numpy as np
 
 from .common import _features_dtype, _raw_features_dtype
 from .lbp import (
-    uniform_lbp_uint8,
     uniform_lbp_uint8_padded_absolute,
     uniform_lbp_uint8_padded_absolute_patch_masked,
-    uniform_lbp_uint8_patch_masked,
 )
 from .utils import get_padded_region, patch_histograms
 
@@ -151,55 +149,16 @@ def _chunk_geometry(job, h: int, w: int):
 # workers
 
 
-def __worker_fastlbp(args):
-    """Whole-image job: one (channel, radius) pair."""
-    _, job = args
-    caller = "run_fastlbp"
-    jobname = job["label"]
-    pid = os.getpid()
-    log.info(f"{caller}: worker {pid}: starting job {jobname}")
-    t0 = time.perf_counter()
+def __worker_fastlbp(df_row_args):
+    """
+    One (channel, radius, chunk) job.
 
-    try:
-        with ExitStack() as stack:
-            shape = job["img_shape_0"], job["img_shape_1"], job["img_shape_2"]
-            nchannels, h, w = shape
-            patchsize = job["patchsize"]
-            nprows, npcols = h // patchsize, w // patchsize
-            offset, nbins = job["output_offset"], job["npoints"] + 2
-
-            all_hist = _shm_array(
-                stack, job["output_shm_name"], (nprows, npcols, job["total_nfeatures"]), _features_dtype
-            )
-            job_hist = all_hist[:, :, offset : offset + nbins]
-
-            patch_mask = None
-            if _patch_mask_name(job):
-                patch_mask = _shm_array(stack, _patch_mask_name(job), (nprows, npcols), np.uint8)
-
-            def compute_codes():
-                img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
-                channel = img[job["channel"]]
-                if patch_mask is not None:
-                    log.debug(f"{caller}: worker {jobname}({pid}): using patch mask")
-                    return uniform_lbp_uint8_patch_masked(
-                        image=channel, patch_mask=patch_mask, patchsize=patchsize, P=job["npoints"], R=job["radius"]
-                    )
-                return uniform_lbp_uint8(image=channel, P=job["npoints"], R=job["radius"])
-
-            _run_job_with_cache(job, caller, job_hist, patchsize, patch_mask, compute_codes)
-    except Exception:
-        log.exception(f"{caller}: worker {jobname}({pid}): exception! Aborting execution.")
-        raise
-
-    log.info(f"{caller}: worker {pid}: finished job {jobname} in {time.perf_counter()-t0:.5g}s")
-    return 0
-
-
-def __chunked_worker_fastlbp(df_row_args):
-    """Chunked job: one (channel, radius, chunk) triple. The chunk is padded by radius+1 pixels."""
+    The kernel gets the whole image channel (no copy) with paddings that select the chunk, so the LBP
+    neighbourhood of the chunk border pixels is read from the real image and the result is identical to
+    processing the whole image at once.
+    """
     _, job = df_row_args
-    caller = "run_chunked_fastlbp"
+    caller = "run_fastlbp"
     jobname = job["label"]
     pid = os.getpid()
     log.info(f"{caller}: worker {pid}: starting job {jobname}")
@@ -228,26 +187,19 @@ def __chunked_worker_fastlbp(df_row_args):
 
             def compute_codes():
                 img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
-                chunk = np.ascontiguousarray(
-                    get_padded_region(
-                        img[job["channel"]],
-                        g["row_px"],
-                        g["col_px"],
-                        g["dim0"],
-                        g["dim1"],
-                        g["top"],
-                        g["bottom"],
-                        g["left"],
-                        g["right"],
-                    )
-                )
                 common = dict(
-                    image=chunk,
+                    image=img[job["channel"]],
                     P=job["npoints"],
                     R=job["radius"],
                     abs_r=g["row_px"],
                     abs_c=g["col_px"],
-                    paddings_top_bottom_left_right=[g["top"], g["bottom"], g["left"], g["right"]],
+                    paddings_top_bottom_left_right=[
+                        g["row_px"],
+                        h - g["row_px"] - g["dim0"],
+                        g["col_px"],
+                        w - g["col_px"] - g["dim1"],
+                    ],
+                    num_threads=int(job.get("num_threads", 1)),
                 )
                 if patch_mask_chunk is not None:
                     log.debug(f"{caller}: worker {jobname}({pid}): using patch mask")
@@ -284,32 +236,21 @@ def __single_patch_fastlbp_worker(df_row_args):
             # patch extent around its center
             before = (patchsize - 1) // 2
             after = patchsize - 1 - before
-            padding_radius = int(np.ceil(job["radius"])) + 1
             center_0, center_1 = job["patch_center_coords"]
-
-            # absolute coordinates of the patch itself (without the LBP padding)
             top_0, left_0 = center_0 - before, center_1 - before
             bottom_0, right_0 = center_0 + after + 1, center_1 + after + 1
             if top_0 < 0 or left_0 < 0 or bottom_0 > h or right_0 > w:
                 raise ValueError(f"patch centered at {(center_0, center_1)} does not fit into the image {(h, w)}")
 
-            pad_top = min(padding_radius, top_0)
-            pad_left = min(padding_radius, left_0)
-            pad_bottom = min(padding_radius, h - bottom_0)
-            pad_right = min(padding_radius, w - right_0)
-
             img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
-            padded_patch = np.ascontiguousarray(
-                img[job["channel"]][top_0 - pad_top : bottom_0 + pad_bottom, left_0 - pad_left : right_0 + pad_right]
-            )
-
+            # the whole channel with paddings that select the patch (no copy)
             lbp_results = uniform_lbp_uint8_padded_absolute(
-                image=padded_patch,
+                image=img[job["channel"]],
                 P=job["npoints"],
                 R=job["radius"],
                 abs_r=top_0,
                 abs_c=left_0,
-                paddings_top_bottom_left_right=[pad_top, pad_bottom, pad_left, pad_right],
+                paddings_top_bottom_left_right=[top_0, h - bottom_0, left_0, w - right_0],
             )
             assert lbp_results.shape == (patchsize, patchsize)
 

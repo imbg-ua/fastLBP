@@ -108,9 +108,24 @@ class TestCache:
         kwargs = dict(
             patchsize=16, ncpus=1, chunksize=3, img_name="chunks", histograms_cache_dir="c", lbp_codes_cache_dir="c"
         )
-        first = run_chunked_fastlbp(small_rgb_image, RADII, NPOINTS, **kwargs)
-        second = run_chunked_fastlbp(np.zeros_like(small_rgb_image), RADII, NPOINTS, **kwargs)
+        first = run_fastlbp(small_rgb_image, RADII, NPOINTS, **kwargs)
+        second = run_fastlbp(np.zeros_like(small_rgb_image), RADII, NPOINTS, **kwargs)
         np.testing.assert_array_equal(first, second)
+
+    def test_lbp_codes_cache_is_reused_across_patch_sizes(self, small_rgb_image):
+        kwargs = dict(ncpus=1, img_name="codes", lbp_codes_cache_dir="codes_cache")
+        run_fastlbp(small_rgb_image, RADII, NPOINTS, patchsize=16, **kwargs)
+        # different patch size, zero image: the result can only be right if the cached codes are used
+        result = run_fastlbp(np.zeros_like(small_rgb_image), RADII, NPOINTS, patchsize=10, **kwargs)
+        np.testing.assert_array_equal(result, reference_features(small_rgb_image, RADII, NPOINTS, 10))
+
+    def test_lbp_codes_cache_with_mask_is_not_shared_across_patch_sizes(self, small_rgb_image, disk_mask):
+        kwargs = dict(ncpus=1, img_name="codes", lbp_codes_cache_dir="codes_cache", img_mask=disk_mask)
+        run_fastlbp(small_rgb_image, RADII, NPOINTS, patchsize=16, **kwargs)
+        zeros = np.zeros_like(small_rgb_image)
+        result = run_fastlbp(zeros, RADII, NPOINTS, patchsize=10, **kwargs)
+        patch_mask = fastlbp.patchify_image_mask(disk_mask, 10)
+        np.testing.assert_array_equal(result, reference_features(zeros, RADII, NPOINTS, 10, patch_mask))
 
     def test_new_radius_is_computed(self, small_rgb_image):
         kwargs = dict(patchsize=16, ncpus=1, img_name="incr", histograms_cache_dir="cache")
@@ -119,23 +134,51 @@ class TestCache:
         np.testing.assert_array_equal(result, reference_features(small_rgb_image, [1, 2, 3], [8, 13, 19], 16))
 
 
-class TestChunked:
-    @pytest.mark.parametrize("chunksize", [1, 2, 3, 7, 100])
-    def test_matches_regular(self, small_rgb_image, chunksize):
+class TestChunks:
+    @pytest.mark.parametrize("chunksize", [None, 1, 2, 3, 7, 100])
+    def test_result_does_not_depend_on_chunksize(self, small_rgb_image, chunksize):
         expected = reference_features(small_rgb_image, RADII, NPOINTS, 16)
-        result = run_chunked_fastlbp(small_rgb_image, RADII, NPOINTS, patchsize=16, ncpus=2, chunksize=chunksize)
+        result = run_fastlbp(small_rgb_image, RADII, NPOINTS, patchsize=16, ncpus=2, chunksize=chunksize)
         np.testing.assert_array_equal(result, expected)
 
     def test_matches_reference_file(self, tex_image, expected_small_features):
-        result = run_chunked_fastlbp(tex_image, RADII, NPOINTS, patchsize=50, ncpus=2, chunksize=4)
+        result = run_fastlbp(tex_image, RADII, NPOINTS, patchsize=50, ncpus=2, chunksize=4)
         np.testing.assert_array_equal(result, expected_small_features)
 
     @pytest.mark.parametrize("method", ["any", "all"])
     def test_img_mask(self, small_rgb_image, disk_mask, method):
         kwargs = dict(patchsize=16, ncpus=1, img_mask=disk_mask, mask_method=method)
-        regular = run_fastlbp(small_rgb_image, RADII, NPOINTS, **kwargs)
-        chunked = run_chunked_fastlbp(small_rgb_image, RADII, NPOINTS, chunksize=3, **kwargs)
-        np.testing.assert_array_equal(regular, chunked)
+        single = run_fastlbp(small_rgb_image, RADII, NPOINTS, **kwargs)
+        chunked = run_fastlbp(small_rgb_image, RADII, NPOINTS, chunksize=3, **kwargs)
+        np.testing.assert_array_equal(single, chunked)
+
+    def test_invalid_chunksize(self, small_rgb_image):
+        with pytest.raises(ValueError, match="chunksize"):
+            run_fastlbp(small_rgb_image, [1], [8], patchsize=16, ncpus=1, chunksize=0)
+
+    def test_deprecated_run_chunked_fastlbp(self, small_rgb_image):
+        expected = run_fastlbp(small_rgb_image, RADII, NPOINTS, patchsize=16, ncpus=1)
+        with pytest.warns(DeprecationWarning, match="run_chunked_fastlbp"):
+            result = run_chunked_fastlbp(small_rgb_image, RADII, NPOINTS, 16, 1, chunksize=2)
+        np.testing.assert_array_equal(result, expected)
+
+
+class TestThreads:
+    @pytest.mark.parametrize("ncpus", [1, 2, 4])
+    def test_threads_do_not_change_result(self, small_rgb_image, ncpus):
+        """Few jobs and several CPUs: the leftover CPUs are used as OpenMP threads inside each job."""
+        gray = np.ascontiguousarray(small_rgb_image[:, :, 1])
+        result = run_fastlbp(gray, [3], [19], patchsize=16, ncpus=ncpus)
+        np.testing.assert_array_equal(result, reference_features(gray, [3], [19], 16))
+
+    def test_split_cpus(self):
+        import fastlbp.fastlbp as pipeline
+
+        split_cpus = getattr(pipeline, "__split_cpus")  # avoid name mangling inside the class
+        threads = 4 if fastlbp.lbp.openmp_enabled() else 1
+        assert split_cpus(8, 2) == (2, threads)
+        assert split_cpus(8, 100) == (8, 1)
+        assert split_cpus(1, 5) == (1, 1)
 
 
 class TestPatch:
@@ -203,7 +246,7 @@ class TestWorkerErrors:
         def boom(*args, **kwargs):
             raise RuntimeError("boom")
 
-        patch_attr.setattr(workers, "uniform_lbp_uint8", boom)
+        patch_attr.setattr(workers, "uniform_lbp_uint8_padded_absolute", boom)
         with pytest.raises(RuntimeError, match="boom"):
             run_fastlbp(small_rgb_image, [1], [8], patchsize=16, ncpus=1)
 
@@ -221,7 +264,7 @@ class TestWorkerErrors:
             return shm
 
         patch_attr.setattr(pipeline.shared_memory, "SharedMemory", tracking)
-        patch_attr.setattr(workers, "uniform_lbp_uint8", lambda *a, **k: 1 / 0)
+        patch_attr.setattr(workers, "uniform_lbp_uint8_padded_absolute", lambda *a, **k: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             run_fastlbp(small_rgb_image, [1], [8], patchsize=16, ncpus=1)
 
