@@ -50,7 +50,6 @@ class TestFastlbpUtils(unittest.TestCase):
                 [11, 12, 13, 14, 15, 16, 17],
             ]
         )
-        patchsize = 2
 
         expected_include_patchmask = np.array(
             [
@@ -251,7 +250,7 @@ class TestFastlbpUtils(unittest.TestCase):
             nfeatures[nfeatures >= (10 + 2)] = 4
             reduced_features_num = nfeatures.sum()
             nrows, ncols, nfeatures = features.shape
-            reduced_features = np.zeros((nrows, ncols, reduced_features_num), dtype=np.int32)
+            reduced_features = np.zeros((nrows, ncols, reduced_features_num), dtype=features.dtype)
             for r, c in itertools.product(range(nrows), range(ncols)):
                 input_offset = 0
                 output_offset = 0
@@ -276,7 +275,7 @@ class TestFastlbpUtils(unittest.TestCase):
             nfeatures[nfeatures >= (10 + 2)] = 6
             reduced_features_num = nfeatures.sum()
             nrows, ncols, nfeatures = features.shape
-            reduced_features = np.zeros((nrows, ncols, reduced_features_num), dtype=np.int32)
+            reduced_features = np.zeros((nrows, ncols, reduced_features_num), dtype=features.dtype)
             for r, c in itertools.product(range(nrows), range(ncols)):
                 input_offset = 0
                 output_offset = 0
@@ -295,10 +294,10 @@ class TestFastlbpUtils(unittest.TestCase):
         ncols, nrows = 3, 7
         npoints = np.arange(7, 25)
         nfeatures = (npoints + 2).sum()
-        features = np.random.randint(0, 100, size=(ncols, nrows, nfeatures))
+        features = np.random.default_rng(0).integers(0, 100, size=(ncols, nrows, nfeatures))
 
         with self.subTest(method="minimal"):
-            reduction_matrix = get_reduction_matrix(npoints, method="minimal")
+            reduction_matrix = get_reduction_matrix(1, npoints, method="minimal")
             # print(f'reduction_matrix shape: ', reduction_matrix.shape)
             # print(f'features shape: ', features.shape)
             test_reduced_features = reduce_features(features, reduction_matrix)
@@ -308,7 +307,7 @@ class TestFastlbpUtils(unittest.TestCase):
             self.assertTrue((test_reduced_features == true_reduced_features).all())
 
         with self.subTest(method="reduced"):
-            reduction_matrix = get_reduction_matrix(npoints, method="reduced")
+            reduction_matrix = get_reduction_matrix(1, npoints, method="reduced")
             # print(f'reduction_matrix shape: ', reduction_matrix.shape)
             # print(f'features shape: ', features.shape)
             test_reduced_features = reduce_features(features, reduction_matrix)
@@ -320,3 +319,86 @@ class TestFastlbpUtils(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# pytest-style tests
+
+
+import pytest  # noqa: E402
+
+from fastlbp.utils import patch_histograms  # noqa: E402
+
+
+def _naive_patch_histograms(codes, patchsize, nbins, patch_mask=None):
+    nprows, npcols = codes.shape[0] // patchsize, codes.shape[1] // patchsize
+    out = np.zeros((nprows, npcols, nbins), dtype=np.int64)
+    for pr in range(nprows):
+        for pc in range(npcols):
+            if patch_mask is not None and patch_mask[pr, pc] == 0:
+                continue
+            out[pr, pc] = np.bincount(get_patch(codes, patchsize, pr, pc).ravel(), minlength=nbins)
+    return out
+
+
+@pytest.mark.parametrize("shape, patchsize", [((64, 64), 16), ((70, 53), 8), ((10, 10), 3), ((5, 5), 5), ((4, 9), 5)])
+def test_patch_histograms_matches_naive(shape, patchsize):
+    rng = np.random.default_rng(0)
+    nbins = 10
+    codes = rng.integers(0, nbins, size=shape, dtype=np.uint16)
+    np.testing.assert_array_equal(
+        patch_histograms(codes, patchsize, nbins), _naive_patch_histograms(codes, patchsize, nbins)
+    )
+
+
+def test_patch_histograms_with_mask_and_out():
+    rng = np.random.default_rng(1)
+    codes = rng.integers(0, 6, size=(40, 30), dtype=np.uint16)
+    patch_mask = rng.integers(0, 2, size=(4, 3), dtype=np.uint8)
+    out = np.full((4, 3, 6 + 2), 99, dtype=np.uint32)
+    patch_histograms(codes, 10, 6, patch_mask, out=out[..., 1:7])
+    np.testing.assert_array_equal(out[..., 1:7], _naive_patch_histograms(codes, 10, 6, patch_mask))
+    assert (out[..., 0] == 99).all() and (out[..., 7] == 99).all()
+
+
+@pytest.mark.parametrize("method", ["any", "all"])
+@pytest.mark.parametrize("patchsize", [3, 8, 13])
+def test_patchify_image_mask_random(method, patchsize):
+    rng = np.random.default_rng(patchsize)
+    mask = (rng.random((50, 47)) > 0.3).astype(np.uint8)
+    mask[:16, :16] = 0
+    mask[-16:, -16:] = 1
+    nprows, npcols = 50 // patchsize, 47 // patchsize
+    expected = np.zeros((nprows, npcols), dtype=np.uint8)
+    for pr in range(nprows):
+        for pc in range(npcols):
+            p = get_patch(mask, patchsize, pr, pc)
+            expected[pr, pc] = (p != 0).all() if method == "all" else (p != 0).any()
+    original = mask.copy()
+    np.testing.assert_array_equal(patchify_image_mask(mask, patchsize, method=method), expected)
+    np.testing.assert_array_equal(mask, original)  # edit_img_mask=False must not modify the input
+
+
+@pytest.mark.parametrize(
+    "r, expected",
+    [
+        (1, [7]),
+        (1.5, [10]),
+        (np.int64(3), [19]),
+        (np.float32(2), [13]),
+        ([1, 2, 3], [7, 13, 19]),
+        (np.arange(1, 4), [7, 13, 19]),
+        ((1, 2), [7, 13]),
+    ],
+)
+def test_get_p_for_r(r, expected):
+    np.testing.assert_array_equal(get_p_for_r(r), expected)
+
+
+@pytest.mark.parametrize("bad", ["3", None, object()])
+def test_get_p_for_r_invalid(bad):
+    with pytest.raises(TypeError):
+        get_p_for_r(bad)
+
+
+def test_get_radii():
+    assert get_radii(5) == [1, 2, 3, 4, 5]

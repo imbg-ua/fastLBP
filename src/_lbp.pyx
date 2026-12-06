@@ -5,7 +5,6 @@
 import numpy as np
 
 cimport numpy as cnp
-from libc.math cimport cos, sin
 
 # from .._shared.interpolation cimport bilinear_interpolation, round
 # from .._shared.transform cimport integrate
@@ -52,14 +51,15 @@ ctypedef fused np_real_numeric:
 ctypedef fused np_numeric:
     np_real_numeric
     np_complexes
-    
+
 
 
 #
 # From skimage\_shared\interpolation.pxd
 #
 
-from libc.math cimport ceil, floor
+from cython.parallel cimport prange
+from libc.math cimport ceil, fabs, floor
 
 # Redefine np_real_numeric to force cross type compilation
 # this allows the output type to be different than the input dtype
@@ -237,72 +237,6 @@ cdef inline void bilinear_interpolation(
     maxc = <long>ceil(c)
     dr = r - minr
     dc = c - minc
-
-    cdef cnp.float64_t top
-    cdef cnp.float64_t bottom
-
-    cdef np_real_numeric top_left = get_pixel2d(image, rows, cols, minr, minc, mode, cval)
-    cdef np_real_numeric top_right = get_pixel2d(image, rows, cols, minr, maxc, mode, cval)
-    cdef np_real_numeric bottom_left = get_pixel2d(image, rows, cols, maxr, minc, mode, cval)
-    cdef np_real_numeric bottom_right = get_pixel2d(image, rows, cols, maxr, maxc, mode, cval)
-
-    top = (1 - dc) * top_left + dc * top_right
-    bottom = (1 - dc) * bottom_left + dc * bottom_right
-    out[0] = <np_real_numeric_out> ((1 - dr) * top + dr * bottom)
-
-
-#
-#
-# From https://github.com/scikit-image/scikit-image/blob/main/skimage/feature/_texture.pyx#L87
-#
-#
-
-
-cdef inline void bilinear_interpolation_absolute(
-        np_real_numeric* image, Py_ssize_t rows, Py_ssize_t cols,
-        np_floats r, np_floats c, np_floats abs_r, np_floats abs_c, char mode, np_real_numeric cval,
-        np_real_numeric_out* out) noexcept nogil:
-    """Bilinear interpolation at a given position in the image using global pixel coordinates
-    to eliminate numerical errors from floating-point arithmetic. 
-
-    This function is particularly needed for chunked image processing. Using relative pixel coordinates
-    for each chunk results in discrepancies in interpolated values compared to the LBP features
-    of the same region obtained from processing the whole image.  
-
-    Parameters
-    ----------
-    image : numeric array
-        Input image.
-    rows, cols : int
-        Shape of image.
-    r, c : np_float
-        Position at which to interpolate.
-    abs_r, abs_c : np_float
-        Absolute position of the pixel at which to interpolate in the full image.
-    mode : {'C', 'W', 'S', 'E', 'R'}
-        Wrapping mode. Constant, Wrap, Symmetric, Edge or Reflect.
-    cval : numeric
-        Constant value to use for constant mode.
-
-    Returns
-    -------
-    value : numeric
-        Interpolated value.
-
-    """
-    cdef np_floats dr, dc
-    cdef long minr, minc, maxr, maxc, abs_minr, abs_minc
-
-    minr = <long>floor(r)
-    minc = <long>floor(c)
-    maxr = <long>ceil(r)
-    maxc = <long>ceil(c)
-
-    abs_minr = <long>floor(abs_r)
-    abs_minc = <long>floor(abs_c)
-    
-    dr = abs_r - abs_minr
-    dc = abs_c - abs_minc
 
     cdef cnp.float64_t top
     cdef cnp.float64_t bottom
@@ -517,385 +451,238 @@ def _local_binary_pattern(cnp.float64_t[:, ::1] image,
     return np.asarray(output)
 
 
-def _uniform_lbp_uint8(cnp.uint8_t[:, ::1] image, int P, cnp.float64_t R):
-    # local position of texture elements
-    rr = - R * np.sin(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cc = R * np.cos(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cdef cnp.float64_t[::1] rp = np.round(rr, 5)
-    cdef cnp.float64_t[::1] cp = np.round(cc, 5)
 
-    # pre-allocate arrays for computation
-    cdef cnp.float64_t[::1] texture = np.zeros(P, dtype=np.float64)
-    cdef signed char[::1] signed_texture = np.zeros(P, dtype=np.int8)
+#
+# Uniform LBP for uint8 images.
+#
+# All public `_uniform_lbp_uint8*` variants share `_uniform_code` (a single pixel) and
+# `_uniform_lbp_region` (a rectangular region, optionally masked, parallelised over rows with OpenMP).
+#
+# The arithmetic is identical to skimage.feature.local_binary_pattern(method="uniform"):
+# bilinear interpolation in double precision, constant (zero) boundary mode, sampling offsets rounded
+# to 5 decimals, and the number of 0/1 transitions does NOT include the wrap-around transition.
+#
 
-    output_shape = (image.shape[0], image.shape[1])
-    cdef cnp.uint16_t[:, ::1] output = np.zeros(output_shape, dtype=np.uint16)
+cdef extern from *:
+    """
+    #ifdef _OPENMP
+    #define FASTLBP_HAS_OPENMP 1
+    #else
+    #define FASTLBP_HAS_OPENMP 0
+    #endif
+    """
+    int FASTLBP_HAS_OPENMP
 
-    cdef Py_ssize_t rows = image.shape[0]
-    cdef Py_ssize_t cols = image.shape[1]
 
-    cdef cnp.uint16_t lbp
-    cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
+def openmp_enabled():
+    """Return True if the extension was compiled with OpenMP (i.e. `num_threads > 1` is effective)."""
+    return FASTLBP_HAS_OPENMP == 1
+
+
+cdef inline double _pixel(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_t cols,
+                          long r, long c) noexcept nogil:
+    if r < 0 or r >= rows or c < 0 or c >= cols:
+        return 0.0
+    return <double>img[r * cols + c]
+
+
+cdef inline cnp.uint16_t _uniform_code(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_t cols,
+                                       Py_ssize_t r, Py_ssize_t c,
+                                       Py_ssize_t shift_r, Py_ssize_t shift_c, bint interior,
+                                       const double* rp, const double* cp, int P) noexcept nogil:
+    """
+    Uniform LBP code of pixel (r, c).
+
+    (r + shift_r, c + shift_c) are the absolute coordinates of the same pixel in the full image; they are only
+    used for the fractional interpolation weights, so that a sub-image gives bit-identical results to the full
+    image. `interior` means that all sampled pixels are inside the image (no bounds checks needed).
+    """
+    cdef double center = <double>img[r * cols + c]
+    cdef double sr, sc, ar, ac, dr, dc, top, bottom, value
+    cdef double tl, tr, bl, br
+    cdef long minr, minc, maxr, maxc
+    cdef int i, bit, prev_bit = -1, changes = 0, n_ones = 0
+    cdef bint shifted = shift_r != 0 or shift_c != 0
+
+    for i in range(P):
+        sr = r + rp[i]
+        sc = c + cp[i]
+
+        minr = <long>floor(sr)
+        minc = <long>floor(sc)
+        # == ceil(); avoids two libm calls per sample
+        maxr = minr + (sr > minr)
+        maxc = minc + (sc > minc)
+        if shifted:
+            ar = (r + shift_r) + rp[i]
+            ac = (c + shift_c) + cp[i]
+            dr = ar - <long>floor(ar)
+            dc = ac - <long>floor(ac)
+        else:
+            dr = sr - minr
+            dc = sc - minc
+
+        if interior:
+            tl = img[minr * cols + minc]
+            tr = img[minr * cols + maxc]
+            bl = img[maxr * cols + minc]
+            br = img[maxr * cols + maxc]
+        else:
+            tl = _pixel(img, rows, cols, minr, minc)
+            tr = _pixel(img, rows, cols, minr, maxc)
+            bl = _pixel(img, rows, cols, maxr, minc)
+            br = _pixel(img, rows, cols, maxr, maxc)
+
+        top = (1 - dc) * tl + dc * tr
+        bottom = (1 - dc) * bl + dc * br
+        value = (1 - dr) * top + dr * bottom
+
+        bit = value - center >= 0
+        changes += bit != prev_bit
+        prev_bit = bit
+        n_ones += bit
+
+    # the first sample was compared with the initial prev_bit = -1, which is not a transition
+    changes -= 1
+    if changes <= 2:
+        return <cnp.uint16_t>n_ones
+    return <cnp.uint16_t>(P + 1)
+
+
+cdef void _uniform_lbp_region(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_t cols,
+                              cnp.uint16_t* out,
+                              Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right,
+                              Py_ssize_t abs_r0, Py_ssize_t abs_c0,
+                              const cnp.uint8_t* mask,
+                              const cnp.uint8_t* patch_mask, Py_ssize_t patchsize,
+                              const double* rp, const double* cp, int P, int num_threads) noexcept nogil:
+    """
+    Compute codes of img[top:rows-bottom, left:cols-right] into `out` (C-contiguous, shape of that region).
+
+    - (abs_r0, abs_c0): absolute coordinates of the region origin img[top, left].
+    - mask: optional pixel mask with the shape of the region; pixels with mask == 0 are skipped (code 0).
+    - patch_mask: optional (out_rows // patchsize, out_cols // patchsize) mask; only pixels of full patches
+      with a non-zero mask value are computed (others get code 0).
+    - Pixels outside the region (the padding) are read as LBP neighbours but not computed.
+    """
+    cdef Py_ssize_t out_rows = rows - top - bottom
+    cdef Py_ssize_t out_cols = cols - left - right
+    cdef Py_ssize_t prows = 0, pcols = 0
+    cdef Py_ssize_t lr, lc, r, c
+    cdef Py_ssize_t shift_r = abs_r0 - top, shift_c = abs_c0 - left
+    cdef Py_ssize_t i, margin = 0
+    cdef bint row_interior
+
+    # pixels at least `margin` away from the image border sample only in-bounds pixels
+    for i in range(P):
+        margin = max(margin, <Py_ssize_t>ceil(fabs(rp[i])), <Py_ssize_t>ceil(fabs(cp[i])))
+    margin += 1
+
+    if patch_mask != NULL:
+        prows = out_rows // patchsize
+        pcols = out_cols // patchsize
+
+    for lr in prange(out_rows, num_threads=num_threads, schedule="dynamic", chunksize=8):
+        if patch_mask != NULL and lr >= prows * patchsize:
+            continue
+        r = lr + top
+        row_interior = r >= margin and r < rows - margin
+        for lc in range(out_cols):
+            if mask != NULL and mask[lr * out_cols + lc] == 0:
+                continue
+            if patch_mask != NULL:
+                if lc >= pcols * patchsize or patch_mask[(lr // patchsize) * pcols + lc // patchsize] == 0:
+                    continue
+            c = lc + left
+            out[lr * out_cols + lc] = _uniform_code(
+                img, rows, cols, r, c, shift_r, shift_c,
+                row_interior and c >= margin and c < cols - margin, rp, cp, P)
+
+
+cdef tuple _sampling_offsets(int P, double R):
+    """Row/column offsets of the P sampling points (same as skimage)."""
+    angles = 2 * np.pi * np.arange(P, dtype=np.float64) / P
+    rp = np.ascontiguousarray(np.round(-R * np.sin(angles), 5))
+    cp = np.ascontiguousarray(np.round(R * np.cos(angles), 5))
+    return rp, cp
+
+
+cdef object _run(const cnp.uint8_t[:, ::1] image, int P, double R,
+                 Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right,
+                 Py_ssize_t abs_r0, Py_ssize_t abs_c0,
+                 const cnp.uint8_t[:, ::1] mask, const cnp.uint8_t[:, ::1] patch_mask, Py_ssize_t patchsize,
+                 int num_threads):
+    if P < 1:
+        raise ValueError("P must be positive")
+    if num_threads < 1:
+        raise ValueError("num_threads must be positive")
+    cdef Py_ssize_t rows = image.shape[0], cols = image.shape[1]
+    if top < 0 or bottom < 0 or left < 0 or right < 0 or top + bottom > rows or left + right > cols:
+        raise ValueError("invalid paddings")
+    out_np = np.zeros((rows - top - bottom, cols - left - right), dtype=np.uint16)
+    cdef cnp.uint16_t[:, ::1] out = out_np
+    if out.shape[0] == 0 or out.shape[1] == 0:
+        return out_np
+
+    cdef const cnp.uint8_t* mask_ptr = NULL
+    cdef const cnp.uint8_t* patch_mask_ptr = NULL
+    if mask is not None:
+        if mask.shape[0] != out.shape[0] or mask.shape[1] != out.shape[1]:
+            raise ValueError("mask must have the shape of the computed region")
+        mask_ptr = &mask[0, 0]
+    if patch_mask is not None:
+        if patchsize < 1:
+            raise ValueError("patchsize must be positive")
+        if patch_mask.shape[0] != out.shape[0] // patchsize or patch_mask.shape[1] != out.shape[1] // patchsize:
+            raise ValueError("patch_mask must have shape (region_rows // patchsize, region_cols // patchsize)")
+        if patch_mask.shape[0] == 0 or patch_mask.shape[1] == 0:
+            return out_np
+        patch_mask_ptr = &patch_mask[0, 0]
+
+    rp_np, cp_np = _sampling_offsets(P, R)
+    cdef const double[::1] rp = rp_np
+    cdef const double[::1] cp = cp_np
 
     with nogil:
-        for r in range(image.shape[0]):
-            for c in range(image.shape[1]):
-                for i in range(P):
-                    # types are [ image/cval, r/c, out ]
-                    bilinear_interpolation[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
-                            &image[0, 0], rows, cols, r + rp[i], c + cp[i],
-                            b'C', 0, &texture[i])
-                # signed / thresholded texture
-                for i in range(P):
-                    if texture[i] - image[r, c] >= 0:
-                        signed_texture[i] = 1
-                    else:
-                        signed_texture[i] = 0
+        _uniform_lbp_region(&image[0, 0], rows, cols, &out[0, 0], top, bottom, left, right, abs_r0, abs_c0,
+                            mask_ptr, patch_mask_ptr, patchsize, &rp[0], &cp[0], P, num_threads)
+    return out_np
 
-                lbp = 0
 
-                # determine number of 0 - 1 changes
-                changes = 0
-                for i in range(P - 1):
-                    changes += (signed_texture[i] - signed_texture[i + 1]) != 0
-                if changes <= 2:
-                    for i in range(P):
-                        lbp += signed_texture[i]
-                else:
-                    lbp = P + 1
+def _uniform_lbp_uint8(const cnp.uint8_t[:, ::1] image, int P, double R, int num_threads=1):
+    return _run(image, P, R, 0, 0, 0, 0, 0, 0, None, None, 0, num_threads)
 
-                output[r, c] = lbp
 
-    return np.asarray(output)
+def _uniform_lbp_uint8_masked(const cnp.uint8_t[:, ::1] image, const cnp.uint8_t[:, ::1] mask, int P, double R,
+                              int num_threads=1):
+    return _run(image, P, R, 0, 0, 0, 0, 0, 0, mask, None, 0, num_threads)
 
-def _uniform_lbp_uint8_padded_absolute(cnp.uint8_t[:, ::1] image, int P, cnp.float64_t R, 
+
+def _uniform_lbp_uint8_patch_masked(const cnp.uint8_t[:, ::1] image, const cnp.uint8_t[:, ::1] patch_mask,
+                                    int patchsize, int P, double R, int num_threads=1):
+    return _run(image, P, R, 0, 0, 0, 0, 0, 0, None, patch_mask, patchsize, num_threads)
+
+
+def _uniform_lbp_uint8_padded_absolute(const cnp.uint8_t[:, ::1] image, int P, double R,
                                        Py_ssize_t abs_r, Py_ssize_t abs_c,
-                                       Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right):
-
-    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the 
-    # use of the absolute coordinates representing the origin of the image
-
-    # local position of texture elements
-    rr = - R * np.sin(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cc = R * np.cos(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cdef cnp.float64_t[::1] rp = np.round(rr, 5)
-    cdef cnp.float64_t[::1] cp = np.round(cc, 5)
-
-    # pre-allocate arrays for computation
-    cdef cnp.float64_t[::1] texture = np.zeros(P, dtype=np.float64)
-    cdef signed char[::1] signed_texture = np.zeros(P, dtype=np.int8)
-
-    # the shape doesn't include padding
-    output_shape = (image.shape[0] - top - bottom, image.shape[1] - left - right)
-
-    cdef cnp.uint16_t[:, ::1] output = np.zeros(output_shape, dtype=np.uint16)
-
-    cdef Py_ssize_t rows = image.shape[0]
-    cdef Py_ssize_t cols = image.shape[1]
-
-    cdef cnp.uint16_t lbp
-    cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
-
-    with nogil:
-        for r in range(top, image.shape[0] - bottom):
-            for c in range(left, image.shape[1] - right):
-                for i in range(P):
-                    # types are [ image/cval, r/c, out ]
-                    bilinear_interpolation_absolute[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
-                            &image[0, 0], rows, cols, r + rp[i], c + cp[i], r + abs_r - top + rp[i], c + abs_c - left + cp[i],
-                            b'C', 0, &texture[i])
-                # signed / thresholded texture
-                for i in range(P):
-                    if texture[i] - image[r, c] >= 0:
-                        signed_texture[i] = 1
-                    else:
-                        signed_texture[i] = 0
-
-                lbp = 0
-
-                # determine number of 0 - 1 changes
-                changes = 0
-                for i in range(P - 1):
-                    changes += (signed_texture[i] - signed_texture[i + 1]) != 0
-                if changes <= 2:
-                    for i in range(P):
-                        lbp += signed_texture[i]
-                else:
-                    lbp = P + 1
-
-                output[r - top, c - left] = lbp
-
-    return np.asarray(output)
-
-
-def _uniform_lbp_uint8_padded_absolute_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] mask, int P, cnp.float64_t R, 
-                                       Py_ssize_t abs_r, Py_ssize_t abs_c,
-                                       Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right):
-
-    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the 
-    # use of the absolute coordinates representing the origin of the image
-
-    # local position of texture elements
-    rr = - R * np.sin(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cc = R * np.cos(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cdef cnp.float64_t[::1] rp = np.round(rr, 5)
-    cdef cnp.float64_t[::1] cp = np.round(cc, 5)
-
-    # pre-allocate arrays for computation
-    cdef cnp.float64_t[::1] texture = np.zeros(P, dtype=np.float64)
-    cdef signed char[::1] signed_texture = np.zeros(P, dtype=np.int8)
-
-    # the shape doesn't include padding
-    output_shape = (image.shape[0] - top - bottom, image.shape[1] - left - right)
-    cdef cnp.uint16_t[:, ::1] output = np.zeros(output_shape, dtype=np.uint16)
-
-    cdef Py_ssize_t rows = image.shape[0]
-    cdef Py_ssize_t cols = image.shape[1]
-
-    cdef cnp.uint16_t lbp
-    cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
-
-    with nogil:
-        for r in range(top, image.shape[0] - bottom):
-            for c in range(left, image.shape[1] - right):
-
-                if mask[r - top, c - bottom] == 0:
-                    continue
-                
-                for i in range(P):
-                    # types are [ image/cval, r/c, out ]
-                    bilinear_interpolation_absolute[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
-                            &image[0, 0], rows, cols, r + rp[i], c + cp[i], r + abs_r - top + rp[i], c + abs_c - left + cp[i],
-                            b'C', 0, &texture[i])
-                # signed / thresholded texture
-                for i in range(P):
-                    if texture[i] - image[r, c] >= 0:
-                        signed_texture[i] = 1
-                    else:
-                        signed_texture[i] = 0
-
-                lbp = 0
-
-                # determine number of 0 - 1 changes
-                changes = 0
-                for i in range(P - 1):
-                    changes += (signed_texture[i] - signed_texture[i + 1]) != 0
-                if changes <= 2:
-                    for i in range(P):
-                        lbp += signed_texture[i]
-                else:
-                    lbp = P + 1
-
-                output[r - top, c - left] = lbp
-
-    return np.asarray(output)
-
-
-def _uniform_lbp_uint8_padded_absolute_patch_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] patch_mask, 
-                                       int patchsize, int P, cnp.float64_t R, 
-                                       Py_ssize_t abs_r, Py_ssize_t abs_c,
-                                       Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right):
-
-    # all the same as in _uniform_lbp_uint8 except for the image range used for computation and the 
-    # use of the absolute coordinates representing the origin of the image
-
-    # local position of texture elements
-    rr = - R * np.sin(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cc = R * np.cos(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cdef cnp.float64_t[::1] rp = np.round(rr, 5)
-    cdef cnp.float64_t[::1] cp = np.round(cc, 5)
-
-    # pre-allocate arrays for computation
-    cdef cnp.float64_t[::1] texture = np.zeros(P, dtype=np.float64)
-    cdef signed char[::1] signed_texture = np.zeros(P, dtype=np.int8)
-
-    # the shape doesn't include padding
-    output_shape = (image.shape[0] - top - bottom, image.shape[1] - left - right)
-    cdef cnp.uint16_t[:, ::1] output = np.zeros(output_shape, dtype=np.uint16)
-
-    cdef Py_ssize_t rows = image.shape[0]
-    cdef Py_ssize_t cols = image.shape[1]
-
-    cdef cnp.uint16_t lbp
-    cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
-
-    # current patch row/col and an internal counter
-    cdef Py_ssize_t patch_rows = (rows - top - bottom) / patchsize
-    cdef Py_ssize_t patch_cols = (cols - left - right) / patchsize
-    cdef Py_ssize_t pr, pc
-    cdef Py_ssize_t pri = 0, pci = 0, r0 = 0, c0 = 0
-
-    with nogil:
-        for pr in range(patch_rows):
-            for pc in range(patch_cols):
-                if patch_mask[pr, pc] == 0:
-                    continue
-
-                r0 = pr * patchsize + top
-                c0 = pc * patchsize + left
-
-                for pri in range(patchsize):
-                    for pci in range(patchsize):
-                        r = r0 + pri
-                        c = c0 + pci
-
-                        for i in range(P):
-                            # types are [ image/cval, r/c, out ]
-                            bilinear_interpolation_absolute[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
-                                    &image[0, 0], rows, cols, r + rp[i], c + cp[i], r + abs_r - top + rp[i], c + abs_c - left + cp[i],
-                                    b'C', 0, &texture[i])
-
-                        # signed / thresholded texture
-                        for i in range(P):
-                            if texture[i] - image[r, c] >= 0:
-                                signed_texture[i] = 1
-                            else:
-                                signed_texture[i] = 0
-
-                        lbp = 0
-
-                        # determine number of 0 - 1 changes
-                        changes = 0
-                        for i in range(P - 1):
-                            changes += (signed_texture[i] - signed_texture[i + 1]) != 0
-                        if changes <= 2:
-                            for i in range(P):
-                                lbp += signed_texture[i]
-                        else:
-                            lbp = P + 1
-
-                        output[r - top, c - left] = lbp
-
-    return np.asarray(output)
-
-
-
-
-def _uniform_lbp_uint8_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] mask, int P, cnp.float64_t R):
-    # local position of texture elements
-    rr = - R * np.sin(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cc = R * np.cos(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cdef cnp.float64_t[::1] rp = np.round(rr, 5)
-    cdef cnp.float64_t[::1] cp = np.round(cc, 5)
-
-    # pre-allocate arrays for computation
-    cdef cnp.float64_t[::1] texture = np.zeros(P, dtype=np.float64)
-    cdef signed char[::1] signed_texture = np.zeros(P, dtype=np.int8)
-
-    output_shape = (image.shape[0], image.shape[1])
-    cdef cnp.uint16_t[:, ::1] output = np.zeros(output_shape, dtype=np.uint16)
-
-    cdef Py_ssize_t rows = image.shape[0]
-    cdef Py_ssize_t cols = image.shape[1]
-
-    cdef cnp.uint16_t lbp
-    cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
-
-    with nogil:
-        for r in range(image.shape[0]):
-            for c in range(image.shape[1]):
-                if mask[r,c] == 0:
-                    continue
-
-                for i in range(P):
-                    # types are [ image/cval, r/c, out ]
-                    bilinear_interpolation[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
-                            &image[0, 0], rows, cols, r + rp[i], c + cp[i],
-                            b'C', 0, &texture[i])
-                # signed / thresholded texture
-                for i in range(P):
-                    if texture[i] - image[r, c] >= 0:
-                        signed_texture[i] = 1
-                    else:
-                        signed_texture[i] = 0
-
-                lbp = 0
-
-                # determine number of 0 - 1 changes
-                changes = 0
-                for i in range(P - 1):
-                    changes += (signed_texture[i] - signed_texture[i + 1]) != 0
-                if changes <= 2:
-                    for i in range(P):
-                        lbp += signed_texture[i]
-                else:
-                    lbp = P + 1
-
-                output[r, c] = lbp
-
-    return np.asarray(output)
-
-
-def _uniform_lbp_uint8_patch_masked(cnp.uint8_t[:, ::1] image, cnp.uint8_t[:, ::1] patch_mask, int patchsize, int P, cnp.float64_t R):
-    # local position of texture elements
-    rr = - R * np.sin(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cc = R * np.cos(2 * np.pi * np.arange(P, dtype=np.float64) / P)
-    cdef cnp.float64_t[::1] rp = np.round(rr, 5)
-    cdef cnp.float64_t[::1] cp = np.round(cc, 5)
-
-    # pre-allocate arrays for computation
-    cdef cnp.float64_t[::1] texture = np.zeros(P, dtype=np.float64)
-    cdef signed char[::1] signed_texture = np.zeros(P, dtype=np.int8)
-
-    output_shape = (image.shape[0], image.shape[1])
-    cdef cnp.uint16_t[:, ::1] output = np.zeros(output_shape, dtype=np.uint16)
-
-    cdef Py_ssize_t rows = image.shape[0]
-    cdef Py_ssize_t cols = image.shape[1]
-
-    cdef cnp.uint16_t lbp
-    cdef Py_ssize_t r, c, changes, i
-    cdef Py_ssize_t rot_index, n_ones
-
-    # current patch row/col and an internal counter
-    cdef Py_ssize_t patch_rows = rows/patchsize
-    cdef Py_ssize_t patch_cols = cols/patchsize
-    cdef Py_ssize_t pr, pc
-    cdef Py_ssize_t pri=0, pci=0, r0=0, c0=0
-
-    with nogil:
-        for pr in range(patch_rows):
-            for pc in range(patch_cols):
-                if patch_mask[pr,pc] == 0:
-                    continue
-
-                r0 = pr*patchsize
-                c0 = pc*patchsize
-
-                for pri in range(patchsize):
-                    for pci in range(patchsize):
-                        r = r0 + pri
-                        c = c0 + pci
-                        
-                        for i in range(P):
-                            # types are [ image/cval, r/c, out ]
-                            bilinear_interpolation[cnp.uint8_t, cnp.float64_t, cnp.float64_t](
-                                    &image[0, 0], rows, cols, r + rp[i], c + cp[i],
-                                    b'C', 0, &texture[i])
-                        # signed / thresholded texture
-                        for i in range(P):
-                            if texture[i] - image[r, c] >= 0:
-                                signed_texture[i] = 1
-                            else:
-                                signed_texture[i] = 0
-
-                        lbp = 0
-
-                        # determine number of 0 - 1 changes
-                        changes = 0
-                        for i in range(P - 1):
-                            changes += (signed_texture[i] - signed_texture[i + 1]) != 0
-                        if changes <= 2:
-                            for i in range(P):
-                                lbp += signed_texture[i]
-                        else:
-                            lbp = P + 1
-
-                        output[r, c] = lbp
-
-    return np.asarray(output)
+                                       Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right,
+                                       int num_threads=1):
+    """Codes of image[top:-bottom, left:-right]; (abs_r, abs_c) are the absolute coordinates of image[top, left]."""
+    return _run(image, P, R, top, bottom, left, right, abs_r, abs_c, None, None, 0, num_threads)
+
+
+def _uniform_lbp_uint8_padded_absolute_masked(const cnp.uint8_t[:, ::1] image, const cnp.uint8_t[:, ::1] mask,
+                                              int P, double R, Py_ssize_t abs_r, Py_ssize_t abs_c,
+                                              Py_ssize_t top, Py_ssize_t bottom, Py_ssize_t left, Py_ssize_t right,
+                                              int num_threads=1):
+    return _run(image, P, R, top, bottom, left, right, abs_r, abs_c, mask, None, 0, num_threads)
+
+
+def _uniform_lbp_uint8_padded_absolute_patch_masked(const cnp.uint8_t[:, ::1] image,
+                                                    const cnp.uint8_t[:, ::1] patch_mask,
+                                                    int patchsize, int P, double R,
+                                                    Py_ssize_t abs_r, Py_ssize_t abs_c,
+                                                    Py_ssize_t top, Py_ssize_t bottom,
+                                                    Py_ssize_t left, Py_ssize_t right,
+                                                    int num_threads=1):
+    return _run(image, P, R, top, bottom, left, right, abs_r, abs_c, None, patch_mask, patchsize, num_threads)

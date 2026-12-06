@@ -22,3 +22,10 @@ dist/
 *.so
 *.html
 *.txt
+
+# Cython-generated sources (regenerated on every build)
+src/_lbp.c
+src/fastlbp/cuda/_lbp_gpu.cpp
+wheelhouse/
+.pytest_cache/
+.ruff_cache/

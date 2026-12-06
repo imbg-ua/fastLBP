@@ -14,21 +14,20 @@ def main():
     mask[h // 4 : (h - h // 4), w // 4 : (w - w // 4)] = 1
 
     radii_list = fastlbp.get_radii(5)
-    npoints_list = [fastlbp.get_p_for_r(r) for r in radii_list]
+    npoints_list = fastlbp.get_p_for_r(radii_list)
     print(npoints_list)
 
     patchsize = 100
 
-    output_abs_path = fastlbp.run_fastlbp(
+    fastlbp.run_fastlbp(
         image,
         radii_list,
         npoints_list,
         patchsize,
         img_mask=mask,
         ncpus=10,
-        outfile_name="lbp_features.npy",  # output file name, will be in the ./data/out
+        savefile="data/out/lbp_features.npy",
         img_name="benchmark",  # human-friendly name, optional
-        save_intermediate_results=False,  # do not use cache
         overwrite_output=True,  # no error if output file already exists
     )
 

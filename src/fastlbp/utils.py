@@ -1,8 +1,8 @@
 # This file does not depend on fastlbp lib and fastlbp.py file.
 
-import logging
 from collections import namedtuple
-from typing import Any, Literal, Union
+from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -46,11 +46,8 @@ def create_sample_image(
 
     print(f"create_sample_image: creating random {imgname}")
     os.makedirs(dir, exist_ok=True)
-    if mode == "L":
-        image_data = np.random.rand(height, width) * 256
-    else:
-        image_data = np.random.rand(height, width, 3) * 256
-    image_data = np.uint8(image_data)
+    shape = (height, width) if mode == "L" else (height, width, 3)
+    image_data = np.random.default_rng().integers(0, 256, size=shape, dtype=np.uint8)
     img = Image.fromarray(image_data, mode)
     img.save(imgname)  # will handle file types automatically
 
@@ -86,9 +83,6 @@ def load_sample_image(height: int, width: int, nchannels: int, type="tiff", dir=
     if len(data.shape) == 2:
         data = data[:, :, None]
     return data
-
-
-from dataclasses import dataclass
 
 
 @dataclass
@@ -205,6 +199,55 @@ def get_padded_region(
     ]
 
 
+def patch_histograms(
+    codes: np.ndarray,
+    patchsize: int,
+    nbins: int,
+    patch_mask: np.ndarray | None = None,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Compute a histogram of integer `codes` for every (patchsize, patchsize) patch.
+
+    Equivalent to (but much faster than)::
+
+        for pr in range(nprows):
+            for pc in range(npcols):
+                out[pr, pc] = np.bincount(get_patch(codes, patchsize, pr, pc).flat, minlength=nbins)
+
+    Trailing pixels that do not form a full patch are ignored.
+    Patches with `patch_mask == 0` get an all-zero histogram.
+
+    ## Parameters
+    - codes: 2d array of non-negative integers < nbins (e.g. LBP codes)
+    - patchsize: int
+    - nbins: int, number of histogram bins (P+2 for uniform LBP)
+    - patch_mask: optional (nprows, npcols) array
+    - out: optional (nprows, npcols, nbins) array (or view) to write the result into
+
+    ## Returns
+    `out` or a new (nprows, npcols, nbins) int64 array.
+    """
+    nprows, npcols = codes.shape[0] // patchsize, codes.shape[1] // patchsize
+    if out is None:
+        out = np.zeros((nprows, npcols, nbins), dtype=np.int64)
+    if nprows == 0 or npcols == 0:
+        return out
+
+    # bin offset of every column: patch column index * nbins
+    col_offsets = (np.arange(npcols * patchsize, dtype=np.intp) // patchsize) * nbins
+    for pr in range(nprows):
+        # process one row of patches at a time to keep the memory footprint small
+        block = codes[pr * patchsize : (pr + 1) * patchsize, : npcols * patchsize]
+        idx = block.astype(np.intp, copy=False) + col_offsets
+        out[pr] = np.bincount(idx.ravel(), minlength=npcols * nbins).reshape(npcols, nbins)
+
+    if patch_mask is not None:
+        out[np.asarray(patch_mask)[:nprows, :npcols] == 0] = 0
+
+    return out
+
+
 def patchify_image_mask(img_mask, patchsize, edit_img_mask=False, method="any"):
     """
     Convert image mask of size (h,w) to a patch mask of size (h//patchsize, w//patchsize).
@@ -232,25 +275,26 @@ def patchify_image_mask(img_mask, patchsize, edit_img_mask=False, method="any"):
     assert method in ["any", "all"], "Mask completion methods are 'any' or 'all'"
     mask_shape = img_mask.shape
     nprows, npcols = mask_shape[0] // patchsize, mask_shape[1] // patchsize
+    h, w = nprows * patchsize, npcols * patchsize
 
-    # patch mask is filled with ONES at first
-    patch_mask = np.ones((nprows, npcols), dtype=np.uint8)
-    method_all = method == "all"
-    method_any = not method_all
+    nonzero = np.asarray(img_mask[:h, :w]).reshape(h, w) != 0
+    blocks = nonzero.reshape(nprows, patchsize, npcols, patchsize)
+    patch_all = blocks.all(axis=(1, 3))
+    patch_any = blocks.any(axis=(1, 3))
 
-    for pr in range(nprows):
-        for pc in range(npcols):
-            patch = get_patch(img_mask, patchsize, pr, pc)
-            if (patch == 0).any():
-                zeropatch = (patch == 0).all()
-                if method_all or zeropatch:
-                    patch_mask[pr, pc] = 0
-                    if edit_img_mask:
-                        patch.fill(0)
-                else:  # method_any and not zeropatch
-                    patch_mask[pr, pc] = 1
-                    if edit_img_mask:
-                        patch.fill(1)
+    patch_mask = (patch_all if method == "all" else patch_any).astype(np.uint8)
+
+    if edit_img_mask:
+        # only patches that contain at least one zero pixel are modified
+        def expand(m):
+            return np.repeat(np.repeat(m, patchsize, axis=0), patchsize, axis=1)
+
+        region = img_mask[:h, :w]
+        if region.ndim == 3:
+            region = region[..., 0]
+        has_zero = ~patch_all
+        region[expand(has_zero & (patch_mask == 0))] = 0
+        region[expand(has_zero & (patch_mask == 1))] = 1
 
     return patch_mask
 
@@ -326,7 +370,7 @@ def get_reduced_hist_masks(P, method="reduced", min_features_to_reduce=12):
     return np.stack(hist_masks)
 
 
-def hist_masks_as_tuple(hist_masks_array) -> Union[MinimalHistMasks, ReducedHistMasks, None]:
+def hist_masks_as_tuple(hist_masks_array) -> MinimalHistMasks | ReducedHistMasks | None:
     """
     Transform feature masks numpy array to a human-friendly namedtuple.
     Returns `None` if there is no feature reduction, i.e. if hist_masks_array is np.eye(P+2).
@@ -430,16 +474,18 @@ def get_all_reduced_features_details(
 
 # cleanup upon exit
 def cleanup_shared_memory(log, shm_segments):
-    """Iterates through and unlinks all registered shared memory regions."""
-    log.debug(f"Unlinking shared memory segments")
+    """Unlink and close all given shared memory segments. Never raises."""
+    log.debug("Unlinking shared memory segments")
     for shm in shm_segments:
+        # unlink first: it always works, while close() fails if numpy arrays still reference the buffer
         try:
-            shm.close()  # Always close before unlinking
-            shm.unlink()  # Removes the name from the system
+            shm.unlink()
             log.debug(f"Unlinked: {shm.name}")
         except FileNotFoundError:
-            log.debug(f"Error: {shm.name}")
             pass
         except Exception as e:
-            log.debug(f"Error during cleanup: {e}")
-            pass
+            log.debug(f"Error unlinking {shm.name}: {e}")
+        try:
+            shm.close()
+        except Exception as e:
+            log.debug(f"Error closing {shm.name}: {e}")

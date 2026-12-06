@@ -1,7 +1,7 @@
 [project]
 name = "fastlbp"
 authors = [
-  { name = "Dmytro Horyslavets", email = "nepotlet@gmail.com" }, 
+  { name = "Dmytro Horyslavets", email = "nepotlet@gmail.com" },
   { name = "Mykhailo Koreshkov", email = "koreshov.m@gmail.com" }
 ]
 maintainers = [
@@ -25,8 +25,8 @@ classifiers = [
 ]
 
 dependencies = [
-  "wheel",
   "scikit-image>=0.22.0",
+  "scipy",
   "numpy>=1.26.0",
   "Pillow>=10.0.1",
   "pandas>=2.1.1",
@@ -34,13 +34,76 @@ dependencies = [
 ]
 dynamic = ["version"]
 
+[project.optional-dependencies]
+test = ["pytest>=7"]
+dev = ["pytest>=7", "pre-commit", "ruff", "cython>=3", "build", "bump-my-version"]
+
 [project.urls]
 "Homepage" = "https://github.com/imbg-ua/fastLBP"
 "Bug Tracker" = "https://github.com/imbg-ua/fastLBP/issues"
 
 [build-system]
-requires = ["setuptools>=61.0", "numpy", "cython"]
+requires = ["setuptools>=61.0", "numpy>=1.26", "cython>=3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.dynamic]
 version = {attr = "fastlbp.__version__"}
+
+[tool.cibuildwheel]
+build = "cp311-* cp312-* cp313-*"
+skip = "*-musllinux_* *-win32 *_i686"
+build-verbosity = 1
+test-requires = ["pytest"]
+test-sources = ["tests", "pyproject.toml"]
+test-command = "python -m pytest -q tests"
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+manylinux-x86_64-image = "manylinux_2_28"
+# GPU-enabled wheels: CUDA runtime is linked statically, so users only need the NVIDIA driver.
+# Without a GPU/driver the package works as usual (CPU only).
+before-all = "bash {project}/scripts/ci/install_cuda_manylinux.sh"
+environment = { FASTLBP_CUDA = "1", CUDA_HOME = "/usr/local/cuda", FASTLBP_CUDA_ARCH = "50;60;70;75;80;86;89;90+PTX", PATH = "/usr/local/cuda/bin:$PATH" }
+# also make sure the GPU extension was really built into the wheel
+test-command = "python -m pytest -q tests && python -c \"import fastlbp, sys; sys.exit(0 if fastlbp.cuda_build_available() else 'GPU extension missing')\""
+
+[tool.cibuildwheel.macos]
+# Apple clang has no OpenMP by default: the build falls back to single-threaded kernels automatically
+environment = { FASTLBP_CUDA = "0" }
+
+[tool.cibuildwheel.windows]
+# OpenMP off: vcomp140.dll is not guaranteed to be present on user machines
+environment = { FASTLBP_CUDA = "0", FASTLBP_OPENMP = "0" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -m 'not slow'"
+markers = ["slow: long-running tests (run with `pytest -m slow`)"]
+filterwarnings = ["ignore:Applying `local_binary_pattern` to floating-point images:UserWarning"]
+
+[tool.black]
+line-length = 120
+
+[tool.isort]
+profile = "black"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["build", "dist", "wheelhouse"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle errors, bugbear, pyupgrade-lite, numpy-specific rules
+select = ["F", "E", "W", "B", "NPY", "UP006", "UP007", "UP035", "PLE"]
+ignore = [
+  "E501",  # line length is handled by black
+  "E731",  # lambda assignment
+  "B905",  # zip() without strict=
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.cython-lint]
+max-line-length = 160
+ignore = ["E501", "E741", "E225", "E226", "E227", "E231", "W291", "W293", "E128", "E127", "E124", "E302", "E303", "E305", "E265", "E262", "E261", "E114", "E116", "E203", "E221", "E222", "E272", "E271"]

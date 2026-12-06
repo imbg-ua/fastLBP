@@ -36,4 +36,3 @@ optional_value = "final"
 filename = "src/fastlbp/__init__.py"
 search = "__version__ = \"{current_version}\""
 replace = "__version__ = \"{new_version}\""
-
