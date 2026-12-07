@@ -16,6 +16,13 @@ from numpy.typing import ArrayLike, NDArray
 
 from ._lbp import openmp_enabled
 from .common import _features_dtype, _raw_features_dtype
+from .sources import (
+    in_process_source,
+    init_worker_source,
+    is_lazy_source,
+    open_source,
+    source_shape,
+)
 from .utils import (
     cleanup_shared_memory,
     int_verbosity_to_logger_level,
@@ -42,6 +49,9 @@ DEFAULT_LEVEL = logging.WARNING
 log.setLevel(DEFAULT_LEVEL)
 
 FastlbpResult = namedtuple("FastlbpResult", "output_abspath, patch_mask")
+
+# Default chunk size (in pixels) for lazy (e.g. Zarr) input when `chunksize` is None.
+LAZY_CHUNK_PIXELS = 2048
 
 
 #####
@@ -89,13 +99,25 @@ def cuda_build_available() -> bool:
         return False
 
 
-def __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask=None, img_patch_mask=None):
-    """Validate common pipeline arguments. Returns a (h, w, c) view of the image."""
-    if not isinstance(img_data, np.ndarray):
-        raise TypeError(f"img_data must be a numpy array, got {type(img_data).__name__}")
-    if img_data.ndim not in (2, 3):
-        raise ValueError(f"img_data must have shape (h, w) or (h, w, c), got {img_data.shape}")
-    if img_data.dtype != np.uint8:
+def __validate_inputs(
+    img_data, radii_list, npoints_list, patchsize, img_mask=None, img_patch_mask=None, allow_lazy=False
+):
+    """
+    Validate common pipeline arguments.
+
+    Returns a (h, w, c) view of a numpy image, or (with `allow_lazy`) the opened lazy source
+    (Zarr array or other sliceable array-like, 2d or 3d) unchanged.
+    """
+    lazy = allow_lazy and is_lazy_source(img_data)
+    if lazy:
+        img_data = open_source(img_data)
+    elif not isinstance(img_data, np.ndarray):
+        hint = " (Zarr arrays and other lazy inputs are supported by run_fastlbp)" if is_lazy_source(img_data) else ""
+        raise TypeError(f"img_data must be a numpy array, got {type(img_data).__name__}{hint}")
+    ndim = len(img_data.shape)
+    if ndim not in (2, 3):
+        raise ValueError(f"img_data must have shape (h, w) or (h, w, c), got {tuple(img_data.shape)}")
+    if np.dtype(img_data.dtype) != np.uint8:
         raise TypeError(f"img_data must have dtype uint8, got {img_data.dtype}")
     if len(radii_list) == 0:
         raise ValueError("radii_list must not be empty")
@@ -110,10 +132,10 @@ def __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask=No
     if int(patchsize) != patchsize or patchsize < 1:
         raise ValueError(f"patchsize must be a positive integer, got {patchsize}")
 
-    if img_data.ndim == 2:
+    if not lazy and img_data.ndim == 2:
         img_data = img_data[:, :, None]
 
-    h, w = img_data.shape[:2]
+    h, w = (int(n) for n in img_data.shape[:2])
     if h < patchsize or w < patchsize:
         raise ValueError(f"image of size {(h, w)} is smaller than a single patch of size {patchsize}")
 
@@ -277,6 +299,14 @@ def __fill_in_image_shm(jobs, input_img_shm, input_img_np):
     jobs["img_shape_2"] = input_img_np.shape[2]  # w
 
 
+def __fill_in_lazy_image(jobs, nchannels, h, w):
+    jobs["img_shm_name"] = ""  # empty: read from the lazy source
+    jobs["img_pixel_dtype"] = np.dtype(np.uint8)
+    jobs["img_shape_0"] = nchannels
+    jobs["img_shape_1"] = h
+    jobs["img_shape_2"] = w
+
+
 def __finalize_jobs(jobs: pd.DataFrame, jobs_csv_savefile: str | None, caller: str, t: float) -> pd.DataFrame:
     # Sort jobs starting from the longest ones, i.e. from larger radii to smaller ones.
     # `level=1` values are radii
@@ -307,17 +337,20 @@ def __split_cpus(ncpus: int, njobs: int) -> tuple[int, int]:
     return nprocs, nthreads
 
 
-def __init_worker(level: int):
+def __init_worker(level: int, source=None):
     log.setLevel(level)
+    init_worker_source(source)
 
 
-def __run_jobs(worker, jobs: pd.DataFrame, nprocs: int, in_process: bool = False):
+def __run_jobs(worker, jobs: pd.DataFrame, nprocs: int, in_process: bool = False, source=None):
+    """Run `worker` over the jobs. `source` is the lazy image (or None), made available to every worker."""
     if in_process:
         # no need to spawn processes; also gives readable tracebacks
-        return [worker(row) for row in jobs.iterrows()]
+        with in_process_source(source):
+            return [worker(row) for row in jobs.iterrows()]
     # NOTE: the parent process never runs multithreaded (OpenMP) kernels itself,
     # so forked workers do not inherit an initialised OpenMP runtime.
-    with Pool(nprocs, initializer=__init_worker, initargs=(log.level,)) as pool:
+    with Pool(nprocs, initializer=__init_worker, initargs=(log.level, source)) as pool:
         return pool.map(func=worker, iterable=jobs.iterrows(), chunksize=1)
 
 
@@ -460,7 +493,12 @@ def run_fastlbp(
 
     ## Parameters:
 
-    `img_data`: np.array of shape (h,w) or (h,w,nchannels) and dtype=np.uint8
+    `img_data`: np.array of shape (h,w) or (h,w,nchannels) and dtype=np.uint8;
+    or a lazy image of the same shape and dtype: a Zarr array, a path/URL of a Zarr array
+    (e.g. "slide.zarr" or "s3://bucket/slide.zarr", needs `pip install 'fastlbp[zarr]'`),
+    or any picklable array-like that supports numpy slicing.
+    A lazy image is never loaded as a whole: each job reads only its chunk plus a halo of
+    `ceil(radius) + 1` pixels (see `chunksize`). The result is identical to the in-memory one.
 
     `radii_list`: list or array of floats [R_i]
 
@@ -504,7 +542,8 @@ def run_fastlbp(
 
     `verbosity`: 1 (warnings only, default) .. 4 (debug).
 
-    `chunksize`: int or None (default). Chunk size in patches. None means the whole image is a single chunk.
+    `chunksize`: int or None (default). Chunk size in patches. None means the whole image is a single chunk
+    for numpy input, and chunks of about `LAZY_CHUNK_PIXELS` (2048) pixels for lazy input.
     Smaller chunks give more, smaller jobs: better load balancing and lower memory per job for large images.
     The result does not depend on `chunksize`.
 
@@ -521,13 +560,19 @@ def run_fastlbp(
     """
     caller = "run_fastlbp"
     with __verbosity(verbosity):
-        img_data = __validate_inputs(img_data, radii_list, npoints_list, patchsize, img_mask, img_patch_mask)
+        img_data = __validate_inputs(
+            img_data, radii_list, npoints_list, patchsize, img_mask, img_patch_mask, allow_lazy=True
+        )
+        lazy = not isinstance(img_data, np.ndarray)
         t = time.perf_counter()
         log.info(f"{caller}: initial setup...")
 
         img_name = __sanitize_img_name(img_name)
-        h, w, nchannels = img_data.shape
+        h, w, nchannels = source_shape(img_data)
         nprows, npcols = h // patchsize, w // patchsize
+        if lazy and chunksize is None:
+            chunksize = max(1, LAZY_CHUNK_PIXELS // patchsize)
+            log.info(f"{caller}: lazy input, using chunksize={chunksize} patches")
         row_idx, col_idx, row_dims, col_dims, chunksize = __chunk_grid(h, w, nprows, npcols, patchsize, chunksize)
         single_chunk = len(row_idx) == 1 and len(col_idx) == 1
 
@@ -535,7 +580,7 @@ def run_fastlbp(
         mask_method_tag = mask_method if img_mask is not None else ""
         using_mask = img_mask is not None or img_patch_mask is not None
         pipeline_hash = __create_pipeline_hash(
-            "fastlbp-chunked", [str(img_data.shape), patchsize, chunksize, mask_tag, mask_method_tag]
+            "fastlbp-chunked", [str((h, w, nchannels)), patchsize, chunksize, mask_tag, mask_method_tag]
         )
         pipeline_name = f"{img_name}-fastlbp-chunked-{pipeline_hash}"
         # LBP codes of a single unmasked chunk (= the whole image) do not depend on the patch size,
@@ -543,7 +588,7 @@ def run_fastlbp(
         # Otherwise the codes depend on the patch size (chunk geometry, patch mask) and are cached per pipeline.
         shareable_codes = single_chunk and not using_mask
         if shareable_codes:
-            codes_hash = __create_pipeline_hash("fastlbp-lbp-codes", [str(img_data.shape)])
+            codes_hash = __create_pipeline_hash("fastlbp-lbp-codes", [str((h, w, nchannels))])
             codes_pipeline_name = f"{img_name}-fastlbp-lbp-codes-{codes_hash}"
         else:
             codes_pipeline_name = pipeline_name
@@ -614,21 +659,34 @@ def run_fastlbp(
         patch_mask = __patch_mask_from_inputs(nprows, npcols, patchsize, mask_method, img_mask, img_patch_mask)
 
         with __SharedArrays() as shm:
-            # Channels go first, then h and w, so that each channel is a contiguous 2d array.
-            input_img_shm, input_img_np = shm.create((nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0))
+            if lazy:
+                # workers read their chunks (with halo) from the source itself
+                __fill_in_lazy_image(jobs, nchannels, h, w)
+            else:
+                # Channels go first, then h and w, so that each channel is a contiguous 2d array.
+                input_img_shm, input_img_np = shm.create(
+                    (nchannels, h, w), np.uint8, copy_from=np.moveaxis(img_data, 2, 0)
+                )
+                __fill_in_image_shm(jobs, input_img_shm, input_img_np)
+                del input_img_np
             patch_mask_shm = None
             if patch_mask is not None:
                 patch_mask_shm, _ = shm.create(patch_mask.shape, np.uint8, copy_from=patch_mask)
             features_shm, features = shm.create((nprows, npcols, total_nfeatures), _features_dtype)
 
-            __fill_in_image_shm(jobs, input_img_shm, input_img_np)
             jobs["patch_mask_shm_name"] = patch_mask_shm.name if patch_mask_shm is not None else ""
             jobs["output_shm_name"] = features_shm.name
             jobs = __finalize_jobs(jobs, jobs_csv_savefile, caller, t)
 
             log.info(f"{caller}: start computation")
             t0 = time.perf_counter()
-            __run_jobs(__worker_fastlbp, jobs, nprocs, in_process=(nprocs == 1 and nthreads == 1))
+            __run_jobs(
+                __worker_fastlbp,
+                jobs,
+                nprocs,
+                in_process=(nprocs == 1 and nthreads == 1),
+                source=img_data if lazy else None,
+            )
             log.info(f"{caller}: computation finished in {time.perf_counter() - t0:.5g}s. Start saving")
 
             if savefile:
@@ -636,7 +694,7 @@ def run_fastlbp(
                 result = FastlbpResult(output_abspath, patch_mask)
             else:
                 result = features.copy()
-            del features, input_img_np
+            del features
 
         log.info(f"{caller}: shared memory unlinked. Goodbye")
         return result

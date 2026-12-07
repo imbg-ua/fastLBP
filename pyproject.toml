@@ -35,7 +35,8 @@ dependencies = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
+zarr = ["zarr>=2.18"]
+test = ["pytest>=7", "zarr>=2.18"]
 dev = ["pytest>=7", "pre-commit", "ruff", "cython>=3", "build", "bump-my-version"]
 
 [project.urls]
