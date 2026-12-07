@@ -115,3 +115,22 @@ def test_uniform_lbp_matches_skimage_big(R):
     data = _random_image(rng, 2000, 3000)
     expected = ski.feature.local_binary_pattern(data, P=P, R=R, method="uniform").astype(np.uint16)
     np.testing.assert_array_equal(uniform_lbp_uint8(data, P=P, R=R), expected)
+
+
+@pytest.mark.parametrize("R", [1.5, 8, 30])
+@pytest.mark.parametrize("num_threads", [1, 4])
+def test_padded_absolute_regions_across_tiles(R, num_threads):
+    """Sub-images of many shapes/offsets (smaller than, equal to and straddling the 64 px kernel tiles)
+    give the codes of the full image, with any thread count."""
+    rng = np.random.default_rng(7)
+    img = _random_image(rng, 301, 263)
+    P = int(get_p_for_r(R)[0])
+    full = uniform_lbp_uint8(img, P, R)
+    h, w = img.shape
+    pad = int(np.ceil(R)) + 1
+    for r0, c0, dr, dc in [(0, 0, 1, 1), (5, 70, 63, 65), (64, 64, 64, 64), (100, 3, 130, 7), (37, 1, 200, 129)]:
+        top, left = min(pad, r0), min(pad, c0)
+        bottom, right = min(pad, h - r0 - dr), min(pad, w - c0 - dc)
+        sub = np.ascontiguousarray(img[r0 - top : r0 + dr + bottom, c0 - left : c0 + dc + right])
+        codes = uniform_lbp_uint8_padded_absolute(sub, P, R, r0, c0, [top, bottom, left, right], num_threads)
+        np.testing.assert_array_equal(codes, full[r0 : r0 + dr, c0 : c0 + dc])
