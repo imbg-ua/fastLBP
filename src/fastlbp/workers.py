@@ -22,6 +22,7 @@ from .lbp import (
     uniform_lbp_uint8_padded_absolute,
     uniform_lbp_uint8_padded_absolute_patch_masked,
 )
+from .sources import get_source, read_region
 from .utils import get_padded_region, patch_histograms
 
 try:
@@ -186,19 +187,33 @@ def __worker_fastlbp(df_row_args):
                 patch_mask_chunk = np.ascontiguousarray(patch_mask[rows, cols])
 
             def compute_codes():
-                img = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])
-                common = dict(
-                    image=img[job["channel"]],
-                    P=job["npoints"],
-                    R=job["radius"],
-                    abs_r=g["row_px"],
-                    abs_c=g["col_px"],
-                    paddings_top_bottom_left_right=[
+                if job["img_shm_name"]:
+                    # the whole channel in shared memory, with paddings that select the chunk (no copy)
+                    image = _shm_array(stack, job["img_shm_name"], shape, job["img_pixel_dtype"])[job["channel"]]
+                    paddings = [
                         g["row_px"],
                         h - g["row_px"] - g["dim0"],
                         g["col_px"],
                         w - g["col_px"] - g["dim1"],
-                    ],
+                    ]
+                else:
+                    # lazy source (e.g. Zarr): read only the chunk plus its LBP halo
+                    image = read_region(
+                        get_source(),
+                        int(job["channel"]),
+                        g["row_px"] - g["top"],
+                        g["row_px"] + g["dim0"] + g["bottom"],
+                        g["col_px"] - g["left"],
+                        g["col_px"] + g["dim1"] + g["right"],
+                    )
+                    paddings = [g["top"], g["bottom"], g["left"], g["right"]]
+                common = dict(
+                    image=image,
+                    P=job["npoints"],
+                    R=job["radius"],
+                    abs_r=g["row_px"],
+                    abs_c=g["col_px"],
+                    paddings_top_bottom_left_right=paddings,
                     num_threads=int(job.get("num_threads", 1)),
                 )
                 if patch_mask_chunk is not None:

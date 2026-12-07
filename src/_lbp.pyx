@@ -58,7 +58,7 @@ ctypedef fused np_numeric:
 # From skimage\_shared\interpolation.pxd
 #
 
-from cython.parallel cimport prange
+from cython.parallel cimport prange, threadid
 from libc.math cimport ceil, fabs, floor
 
 # Redefine np_real_numeric to force cross type compilation
@@ -456,7 +456,7 @@ def _local_binary_pattern(cnp.float64_t[:, ::1] image,
 # Uniform LBP for uint8 images.
 #
 # All public `_uniform_lbp_uint8*` variants share `_uniform_code` (a single pixel) and
-# `_uniform_lbp_region` (a rectangular region, optionally masked, parallelised over rows with OpenMP).
+# `_uniform_lbp_region` (a rectangular region, optionally masked, parallelised over 64x64 tiles with OpenMP).
 #
 # The arithmetic is identical to skimage.feature.local_binary_pattern(method="uniform"):
 # bilinear interpolation in double precision, constant (zero) boundary mode, sampling offsets rounded
@@ -486,41 +486,56 @@ cdef inline double _pixel(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_t co
     return <double>img[r * cols + c]
 
 
-cdef inline cnp.uint16_t _uniform_code(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_t cols,
-                                       Py_ssize_t r, Py_ssize_t c,
-                                       Py_ssize_t shift_r, Py_ssize_t shift_c, bint interior,
-                                       const double* rp, const double* cp, int P) noexcept nogil:
-    """
-    Uniform LBP code of pixel (r, c).
+# Pixels are processed in TILE x TILE tiles. For each tile, the sampling coordinates and interpolation
+# weights of every (row, sample) and (column, sample) pair are tabulated once: they depend only on the row
+# (resp. the column), so the inner loop does no floor() calls. Each table entry is computed with exactly the
+# same expressions as a direct per-pixel computation, so the codes are unchanged (bit-identical).
+cdef enum:
+    TILE = 64
 
-    (r + shift_r, c + shift_c) are the absolute coordinates of the same pixel in the full image; they are only
-    used for the fractional interpolation weights, so that a sub-image gives bit-identical results to the full
-    image. `interior` means that all sampled pixels are inside the image (no bounds checks needed).
+
+cdef inline void _axis_table(Py_ssize_t pos, Py_ssize_t shift, bint shifted, const double* offsets, int P,
+                             Py_ssize_t* lo, Py_ssize_t* hi, double* weight) noexcept nogil:
+    """Sampling coordinates and weights along one axis for local position `pos` (absolute: pos + shift)."""
+    cdef double s, a
+    cdef Py_ssize_t m
+    cdef int i
+    for i in range(P):
+        s = pos + offsets[i]
+        m = <Py_ssize_t>floor(s)
+        lo[i] = m
+        # == ceil(); avoids a libm call
+        hi[i] = m + (s > m)
+        if shifted:
+            # weights from absolute coordinates: a sub-image gives bit-identical results to the full image
+            a = (pos + shift) + offsets[i]
+            weight[i] = a - <Py_ssize_t>floor(a)
+        else:
+            weight[i] = s - m
+
+
+cdef inline cnp.uint16_t _uniform_code(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_t cols,
+                                       Py_ssize_t r, Py_ssize_t c, bint interior,
+                                       const Py_ssize_t* rlo, const Py_ssize_t* rhi, const double* rw,
+                                       const Py_ssize_t* clo, const Py_ssize_t* chi, const double* cw,
+                                       int P) noexcept nogil:
+    """
+    Uniform LBP code of pixel (r, c), given the tabulated sampling coordinates/weights of its row and column.
+    `interior` means that all sampled pixels are inside the image (no bounds checks needed).
     """
     cdef double center = <double>img[r * cols + c]
-    cdef double sr, sc, ar, ac, dr, dc, top, bottom, value
+    cdef double dr, dc, top, bottom, value
     cdef double tl, tr, bl, br
-    cdef long minr, minc, maxr, maxc
+    cdef Py_ssize_t minr, minc, maxr, maxc
     cdef int i, bit, prev_bit = -1, changes = 0, n_ones = 0
-    cdef bint shifted = shift_r != 0 or shift_c != 0
 
     for i in range(P):
-        sr = r + rp[i]
-        sc = c + cp[i]
-
-        minr = <long>floor(sr)
-        minc = <long>floor(sc)
-        # == ceil(); avoids two libm calls per sample
-        maxr = minr + (sr > minr)
-        maxc = minc + (sc > minc)
-        if shifted:
-            ar = (r + shift_r) + rp[i]
-            ac = (c + shift_c) + cp[i]
-            dr = ar - <long>floor(ar)
-            dc = ac - <long>floor(ac)
-        else:
-            dr = sr - minr
-            dc = sc - minc
+        minr = rlo[i]
+        maxr = rhi[i]
+        minc = clo[i]
+        maxc = chi[i]
+        dr = rw[i]
+        dc = cw[i]
 
         if interior:
             tl = img[minr * cols + minc]
@@ -555,7 +570,8 @@ cdef void _uniform_lbp_region(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_
                               Py_ssize_t abs_r0, Py_ssize_t abs_c0,
                               const cnp.uint8_t* mask,
                               const cnp.uint8_t* patch_mask, Py_ssize_t patchsize,
-                              const double* rp, const double* cp, int P, int num_threads) noexcept nogil:
+                              const double* rp, const double* cp, int P, int num_threads,
+                              Py_ssize_t* idx_scratch, double* weight_scratch) noexcept nogil:
     """
     Compute codes of img[top:rows-bottom, left:cols-right] into `out` (C-contiguous, shape of that region).
 
@@ -564,14 +580,24 @@ cdef void _uniform_lbp_region(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_
     - patch_mask: optional (out_rows // patchsize, out_cols // patchsize) mask; only pixels of full patches
       with a non-zero mask value are computed (others get code 0).
     - Pixels outside the region (the padding) are read as LBP neighbours but not computed.
+    - idx_scratch: num_threads * 4 * TILE * P entries; weight_scratch: num_threads * 2 * TILE * P entries.
     """
     cdef Py_ssize_t out_rows = rows - top - bottom
     cdef Py_ssize_t out_cols = cols - left - right
     cdef Py_ssize_t prows = 0, pcols = 0
-    cdef Py_ssize_t lr, lc, r, c
+    cdef Py_ssize_t lr, lc, r, c, tr0, tc0, tr1, tc1, t, ntr, ntc, k
     cdef Py_ssize_t shift_r = abs_r0 - top, shift_c = abs_c0 - left
+    cdef bint shifted = shift_r != 0 or shift_c != 0
     cdef Py_ssize_t i, margin = 0
+    cdef Py_ssize_t tp = TILE * P
     cdef bint row_interior
+    cdef Py_ssize_t* rlo
+    cdef Py_ssize_t* rhi
+    cdef Py_ssize_t* clo
+    cdef Py_ssize_t* chi
+    cdef double* rw
+    cdef double* cw
+    cdef int tid
 
     # pixels at least `margin` away from the image border sample only in-bounds pixels
     for i in range(P):
@@ -582,21 +608,45 @@ cdef void _uniform_lbp_region(const cnp.uint8_t* img, Py_ssize_t rows, Py_ssize_
         prows = out_rows // patchsize
         pcols = out_cols // patchsize
 
-    for lr in prange(out_rows, num_threads=num_threads, schedule="dynamic", chunksize=8):
-        if patch_mask != NULL and lr >= prows * patchsize:
-            continue
-        r = lr + top
-        row_interior = r >= margin and r < rows - margin
-        for lc in range(out_cols):
-            if mask != NULL and mask[lr * out_cols + lc] == 0:
+    ntr = (out_rows + TILE - 1) // TILE
+    ntc = (out_cols + TILE - 1) // TILE
+    for t in prange(ntr * ntc, num_threads=num_threads, schedule="dynamic", chunksize=1):
+        tid = threadid()
+        rlo = idx_scratch + tid * 4 * tp
+        rhi = rlo + tp
+        clo = rhi + tp
+        chi = clo + tp
+        rw = weight_scratch + tid * 2 * tp
+        cw = rw + tp
+
+        tr0 = (t // ntc) * TILE
+        tc0 = (t % ntc) * TILE
+        tr1 = min(tr0 + TILE, out_rows)
+        tc1 = min(tc0 + TILE, out_cols)
+
+        for k in range(tr1 - tr0):
+            _axis_table(tr0 + k + top, shift_r, shifted, rp, P, rlo + k * P, rhi + k * P, rw + k * P)
+        for k in range(tc1 - tc0):
+            _axis_table(tc0 + k + left, shift_c, shifted, cp, P, clo + k * P, chi + k * P, cw + k * P)
+
+        for lr in range(tr0, tr1):
+            if patch_mask != NULL and lr >= prows * patchsize:
                 continue
-            if patch_mask != NULL:
-                if lc >= pcols * patchsize or patch_mask[(lr // patchsize) * pcols + lc // patchsize] == 0:
+            r = lr + top
+            row_interior = r >= margin and r < rows - margin
+            for lc in range(tc0, tc1):
+                if mask != NULL and mask[lr * out_cols + lc] == 0:
                     continue
-            c = lc + left
-            out[lr * out_cols + lc] = _uniform_code(
-                img, rows, cols, r, c, shift_r, shift_c,
-                row_interior and c >= margin and c < cols - margin, rp, cp, P)
+                if patch_mask != NULL:
+                    if lc >= pcols * patchsize or patch_mask[(lr // patchsize) * pcols + lc // patchsize] == 0:
+                        continue
+                c = lc + left
+                out[lr * out_cols + lc] = _uniform_code(
+                    img, rows, cols, r, c,
+                    row_interior and c >= margin and c < cols - margin,
+                    rlo + (lr - tr0) * P, rhi + (lr - tr0) * P, rw + (lr - tr0) * P,
+                    clo + (lc - tc0) * P, chi + (lc - tc0) * P, cw + (lc - tc0) * P,
+                    P)
 
 
 cdef tuple _sampling_offsets(int P, double R):
@@ -643,9 +693,17 @@ cdef object _run(const cnp.uint8_t[:, ::1] image, int P, double R,
     cdef const double[::1] rp = rp_np
     cdef const double[::1] cp = cp_np
 
+    # per-thread tables of _uniform_lbp_region (without OpenMP, prange runs on one thread with threadid() == 0)
+    cdef int nthreads = num_threads if FASTLBP_HAS_OPENMP else 1
+    idx_np = np.empty(nthreads * 4 * TILE * P, dtype=np.intp)
+    weight_np = np.empty(nthreads * 2 * TILE * P, dtype=np.float64)
+    cdef Py_ssize_t[::1] idx_scratch = idx_np
+    cdef double[::1] weight_scratch = weight_np
+
     with nogil:
         _uniform_lbp_region(&image[0, 0], rows, cols, &out[0, 0], top, bottom, left, right, abs_r0, abs_c0,
-                            mask_ptr, patch_mask_ptr, patchsize, &rp[0], &cp[0], P, num_threads)
+                            mask_ptr, patch_mask_ptr, patchsize, &rp[0], &cp[0], P, nthreads,
+                            &idx_scratch[0], &weight_scratch[0])
     return out_np
 
 

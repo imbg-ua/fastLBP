@@ -131,6 +131,22 @@ Features:
 - Optional on-disk caches (`histograms_cache_dir`, `lbp_codes_cache_dir`) to resume interrupted runs, add radii,
   or change the patch size without recomputing the LBP codes (single chunk, no mask)
 - Masks (`img_mask` or `img_patch_mask`) to compute only selected patches
+- Lazy input: give `run_fastlbp` a Zarr array (or the location of one) instead of a numpy array, see below
+
+#### Images larger than RAM: Zarr input
+
+```python
+# pip install 'fastlbp[zarr]'
+features = fastlbp.run_fastlbp("slide.zarr", radii, fastlbp.get_p_for_r(radii), patchsize=50, ncpus=-1)
+# also: an opened zarr.Array, an "s3://..." URL (with fsspec/s3fs), or any picklable array-like with numpy slicing
+```
+
+The image (shape `(h, w)` or `(h, w, c)`, dtype uint8) is never loaded as a whole: each job reads only its chunk
+plus a halo of `ceil(radius) + 1` pixels, directly from local disk or object storage. The default chunk is about
+2048 px (`fastlbp.fastlbp.LAZY_CHUNK_PIXELS`); set `chunksize` to change it. Features are bit-identical to the
+in-memory pipeline, and `histograms_cache_dir` works the same way (resume interrupted runs).
+For efficient reads, store the image with chunks of a few hundred to a few thousand pixels and all channels in one
+chunk, e.g. `zarr.create_array(..., chunks=(1024, 1024, 3))`. Masks are still numpy arrays.
 
 `run_chunked_fastlbp` is deprecated: it is the same as `run_fastlbp(..., chunksize=...)`.
 
